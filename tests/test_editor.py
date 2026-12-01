@@ -81,6 +81,29 @@ def test_create_clip_edit_rejects_out_of_range_trim(tmp_path, monkeypatch):
         jobs.create_clip_edit(job_id, "clip-01.mp4", tmp_path, settings)
 
 
+def test_create_clip_edit_validates_brand_render_preferences(tmp_path, monkeypatch):
+    job_id, job_dir = _fixture_job(tmp_path, monkeypatch)
+    settings = _settings()
+    settings["brand_primary_color"] = "#123ABC"
+    settings["brand_accent_color"] = "#F0A020"
+    settings["brand_font_family"] = "Inter"
+    state = jobs.create_clip_edit(job_id, "clip-01.mp4", tmp_path, settings)
+    saved = jobs.get_clip_edit(job_id, state["edit_id"], tmp_path)
+    assert saved["settings"]["brand_primary_color"] == "#123ABC"
+    assert saved["settings"]["brand_accent_color"] == "#F0A020"
+    assert saved["settings"]["brand_font_family"] == "Inter"
+
+    invalid = _settings()
+    invalid["brand_primary_color"] = "url(https://attacker.example)"
+    with pytest.raises(ValueError, match="six-digit HEX"):
+        jobs.create_clip_edit(job_id, "clip-01.mp4", tmp_path, invalid)
+
+    invalid = _settings()
+    invalid["brand_font_family"] = "url(https://attacker.example)"
+    with pytest.raises(ValueError, match="Unsupported brand font"):
+        jobs.create_clip_edit(job_id, "clip-01.mp4", tmp_path, invalid)
+
+
 def test_create_clip_edit_rejects_path_traversal_and_missing_source(tmp_path, monkeypatch):
     job_id, job_dir = _fixture_job(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="Invalid clip reference"):
