@@ -473,7 +473,11 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
         raise ValueError("This job has reached its 20 saved edit versions limit")
     edit_id = uuid.uuid4().hex
     if logo_url:
-        _stage_brand_logo(logo_url, edits_root / edit_id / "brand-logo.png")
+        try:
+            _stage_brand_logo(logo_url, edits_root / edit_id / "brand-logo.png")
+        except Exception:
+            shutil.rmtree(edits_root / edit_id, ignore_errors=True)
+            raise
     state = {
         "edit_id": edit_id,
         "job_id": job_id,
