@@ -29,6 +29,9 @@ type ClipForgeProps = {
   transitionDurationSeconds: number;
   brollOverlays: BrollOverlay[];
   brandTemplate: BrandTemplate;
+  brandPrimaryColor: string;
+  brandAccentColor: string;
+  brandFontFamily: "Arial" | "Inter" | "Georgia" | "Verdana" | "Impact";
 };
 
 const clamp = (value: number, min: number, max: number) =>
@@ -88,7 +91,9 @@ const CaptionOverlay: React.FC<{
   style: CaptionStyle;
   position: CaptionPosition;
   brandTemplate: BrandTemplate;
-}> = ({ captions, style, position, brandTemplate }) => {
+  brandAccentColor: string;
+  brandFontFamily: string;
+}> = ({ captions, style, position, brandTemplate, brandAccentColor, brandFontFamily }) => {
   const frame = useCurrentFrame();
   const { fps, height } = useVideoConfig();
   const seconds = frame / fps;
@@ -117,7 +122,7 @@ const CaptionOverlay: React.FC<{
     clean: "#FFFFFF",
     neon: "#F0ABFC",
   };
-  const activeAccent = templateAccent[brandTemplate] || templateAccent.classic;
+  const activeAccent = brandAccentColor || templateAccent[brandTemplate] || templateAccent.classic;
   const palette = style === "karaoke"
     ? { active: activeAccent, inactive: "#FFFFFF", background: "rgba(0,0,0,0.58)" }
     : style === "bold"
@@ -132,7 +137,7 @@ const CaptionOverlay: React.FC<{
       transform: position === "center" ? "translateY(-50%)" : undefined,
       display: "flex", justifyContent: "center", flexWrap: "wrap",
       gap: "0.22em", textAlign: "center",
-      fontFamily: "Arial, sans-serif", fontSize: "clamp(30px, 5.4vw, 68px)",
+      fontFamily: brandFontFamily + ", sans-serif", fontSize: "clamp(30px, 5.4vw, 68px)",
       fontWeight: 900, lineHeight: 1.16,
       letterSpacing: style === "minimal" ? "0.01em" : "-0.025em",
       color: "#fff", textShadow: "0 3px 14px rgba(0,0,0,0.95)",
@@ -182,6 +187,7 @@ const BrollOverlayLayer: React.FC<{ overlays: BrollOverlay[] }> = ({ overlays })
 const ClipForgeComposition: React.FC<ClipForgeProps> = ({
   captions, focusKeyframes, sourceWidth, sourceHeight, captionStyle, captionPosition,
   transition, transitionDurationSeconds, brollOverlays, brandTemplate,
+  brandPrimaryColor, brandAccentColor, brandFontFamily,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
@@ -203,14 +209,14 @@ const ClipForgeComposition: React.FC<ClipForgeProps> = ({
   };
 
   return (
-    <AbsoluteFill style={{ backgroundColor: "#080b12", opacity: fadeOpacity(frame) }}>
+    <AbsoluteFill style={{ backgroundColor: brandPrimaryColor, opacity: fadeOpacity(frame) }}>
       <OffthreadVideo
         src={staticFile("clip.mp4")}
         volume={fadeOpacity}
         style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition }}
       />
       <BrollOverlayLayer overlays={brollOverlays || []} />
-      <CaptionOverlay captions={captions} style={captionStyle} position={captionPosition} brandTemplate={brandTemplate} />
+      <CaptionOverlay captions={captions} style={captionStyle} position={captionPosition} brandTemplate={brandTemplate} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} />
     </AbsoluteFill>
   );
 };
@@ -223,7 +229,7 @@ export const RemotionRoot: React.FC = () => (
     fps={30}
     width={1080}
     height={1920}
-    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic" }}
+    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial" }}
     calculateMetadata={({ props }) => {
       const dimensions = props.aspectRatio === "16:9" ? { width: 1920, height: 1080 }
         : props.aspectRatio === "1:1" ? { width: 1080, height: 1080 }
