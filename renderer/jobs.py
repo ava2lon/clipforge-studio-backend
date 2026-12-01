@@ -404,6 +404,14 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
         if start < 0 or end <= start or end > duration:
             raise ValueError("Caption timestamps must fall within the original clip")
     settings["captions"] = sorted(captions, key=lambda item: (float(item["start"]), float(item["end"])))
+    settings.setdefault("brand_primary_color", "#080b12")
+    settings.setdefault("brand_accent_color", "#FDE047")
+    settings.setdefault("brand_font_family", "Arial")
+    for key in ("brand_primary_color", "brand_accent_color"):
+        if not isinstance(settings[key], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", settings[key]):
+            raise ValueError(f"{key} must be a six-digit HEX color")
+    if settings["brand_font_family"] not in {"Arial", "Inter", "Georgia", "Verdana", "Impact"}:
+        raise ValueError("Unsupported brand font family")
     edits_root = job_dir / "edits"
     if edits_root.exists() and sum(1 for item in edits_root.iterdir() if item.is_dir()) >= 20:
         raise ValueError("This job has reached its 20 saved edit versions limit")
@@ -571,6 +579,7 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                 settings["caption_style"], settings["caption_position"],
                 settings["transition"], float(settings["transition_duration"]),
                 placements, settings["brand_template"],
+                settings["brand_primary_color"], settings["brand_accent_color"], settings["brand_font_family"],
             )
         finally:
             trimmed.unlink(missing_ok=True)
