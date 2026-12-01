@@ -291,7 +291,10 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                           caption_style: str = "karaoke", caption_position: str = "bottom",
                           transition: str = "none", transition_duration: float = 0.5,
                           broll_placements: list[dict[str, Any]] | None = None,
-                          brand_template: str = "classic") -> Path:
+                          brand_template: str = "classic",
+                          brand_primary_color: str = "#080b12",
+                          brand_accent_color: str = "#FDE047",
+                          brand_font_family: str = "Arial") -> Path:
     # Remotion's public/clip.mp4, props file and output path are shared by all workers.
     with _REMOTION_LOCK:
         project = Path(__file__).resolve().parents[1] / "remotion"
@@ -336,6 +339,9 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                 "transitionDurationSeconds": transition_duration,
                 "brollOverlays": broll_props,
                 "brandTemplate": brand_template,
+                "brandPrimaryColor": brand_primary_color,
+                "brandAccentColor": brand_accent_color,
+                "brandFontFamily": brand_font_family,
             }),
                                   encoding="utf-8")
             rendered.unlink(missing_ok=True)
