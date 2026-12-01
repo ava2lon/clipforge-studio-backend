@@ -3,6 +3,7 @@ import {
   AbsoluteFill,
   Composition,
   OffthreadVideo,
+  Img,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
@@ -32,6 +33,7 @@ type ClipForgeProps = {
   brandPrimaryColor: string;
   brandAccentColor: string;
   brandFontFamily: "Arial" | "Inter" | "Georgia" | "Verdana" | "Impact";
+  brandLogoSrc: string | null;
 };
 
 const clamp = (value: number, min: number, max: number) =>
@@ -187,7 +189,7 @@ const BrollOverlayLayer: React.FC<{ overlays: BrollOverlay[] }> = ({ overlays })
 const ClipForgeComposition: React.FC<ClipForgeProps> = ({
   captions, focusKeyframes, sourceWidth, sourceHeight, captionStyle, captionPosition,
   transition, transitionDurationSeconds, brollOverlays, brandTemplate,
-  brandPrimaryColor, brandAccentColor, brandFontFamily,
+  brandPrimaryColor, brandAccentColor, brandFontFamily, brandLogoSrc,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
@@ -215,6 +217,21 @@ const ClipForgeComposition: React.FC<ClipForgeProps> = ({
         volume={fadeOpacity}
         style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition }}
       />
+      {brandLogoSrc ? (
+        <Img
+          src={staticFile(brandLogoSrc)}
+          style={{
+            position: "absolute",
+            top: "4.5%",
+            left: "5%",
+            width: "16%",
+            height: "10%",
+            objectFit: "contain",
+            objectPosition: "left top",
+            filter: "drop-shadow(0 2px 8px rgba(0,0,0,0.65))",
+          }}
+        />
+      ) : null}
       <BrollOverlayLayer overlays={brollOverlays || []} />
       <CaptionOverlay captions={captions} style={captionStyle} position={captionPosition} brandTemplate={brandTemplate} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} />
     </AbsoluteFill>
@@ -229,7 +246,7 @@ export const RemotionRoot: React.FC = () => (
     fps={30}
     width={1080}
     height={1920}
-    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial" }}
+    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial", brandLogoSrc: null }}
     calculateMetadata={({ props }) => {
       const dimensions = props.aspectRatio === "16:9" ? { width: 1920, height: 1080 }
         : props.aspectRatio === "1:1" ? { width: 1080, height: 1080 }
