@@ -208,3 +208,44 @@ def test_broll_placements_skip_unmatched_and_too_short_assets():
         {"path": "/tmp/short.mp4", "keywords": ["quiet"], "duration": 0.5},
     ]
     assert _broll_placements(captions, 8.0, assets) == []
+
+
+def test_render_with_remotion_copies_and_cleans_private_brand_logo(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from pathlib import Path
+    import renderer.pipeline as pipeline
+
+    project = tmp_path / "remotion"
+    package = project / "node_modules" / ".bin" / "remotion"
+    package.parent.mkdir(parents=True)
+    package.write_text("test executable")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source-video")
+    logo = tmp_path / "edit" / "brand-logo.png"
+    logo.parent.mkdir()
+    logo.write_bytes(b"sanitized-logo")
+    output = tmp_path / "result.mp4"
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        props_arg = next(item for item in command if item.startswith("--props="))
+        props_path = Path(props_arg.split("=", 1)[1])
+        captured["props"] = json.loads(props_path.read_text(encoding="utf-8"))
+        captured["logo_bytes"] = (project / "public" / "brand-logo.png").read_bytes()
+        Path(command[4]).write_bytes(b"rendered-video")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(pipeline, "__file__", str(tmp_path / "renderer" / "pipeline.py"))
+    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
+
+    result = pipeline._render_with_remotion(
+        source, output, 2.0, [], brand_logo=logo,
+    )
+
+    assert result == output
+    assert output.read_bytes() == b"rendered-video"
+    assert captured["props"]["brandLogoSrc"] == "brand-logo.png"
+    assert captured["logo_bytes"] == b"sanitized-logo"
+    assert not (project / "public" / "brand-logo.png").exists()
+    assert not (project / "public" / "clip.mp4").exists()
