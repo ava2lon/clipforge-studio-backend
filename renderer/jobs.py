@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 import logging
 import math
 import os
@@ -19,7 +20,7 @@ from typing import Any
 
 from renderer.job_store import JobStore
 from renderer.pipeline import PipelineError, _clean_audio, _render_with_remotion, analyze_and_extract, probe_media
-from renderer.security import is_allowed_supabase_storage_url
+from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer.ingestion import download_direct_mp4, download_social_video, ensure_supported_ingestion_source
 
 _MAX_WORKERS = max(1, int(os.getenv("CLIPFORGE_MAX_WORKERS", "1")))
@@ -365,6 +366,57 @@ def _write_edit_state(path: Path, payload: dict[str, Any]) -> None:
     os.replace(partial, path)
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _stage_brand_logo(signed_url: str, output: Path) -> None:
+    """Fetch, decode and re-encode a short-lived private raster logo; never persist its signed URL."""
+    if not is_allowed_brand_logo_url(signed_url):
+        raise ValueError("Brand logo URL is not an allowed private Storage signed URL")
+    request = urllib.request.Request(
+        signed_url,
+        headers={"Accept": "image/png,image/jpeg,image/webp", "User-Agent": "ClipForge-Studio/1.0"},
+    )
+    try:
+        opener = urllib.request.build_opener(_RejectRedirects())
+        with opener.open(request, timeout=20) as response:
+            if response.getcode() != 200:
+                raise ValueError("Private Brand Kit logo retrieval failed")
+            content_type = response.headers.get_content_type()
+            if content_type not in {"image/png", "image/jpeg", "image/webp"}:
+                raise ValueError("Brand logo must be PNG, JPEG, or WebP")
+            declared_length = response.headers.get("Content-Length")
+            if declared_length and int(declared_length) > 5 * 1024 * 1024:
+                raise ValueError("Brand logo exceeds the 5 MB limit")
+            payload = response.read(5 * 1024 * 1024 + 1)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Could not retrieve the private Brand Kit logo") from exc
+    if not payload or len(payload) > 5 * 1024 * 1024:
+        raise ValueError("Brand logo must be between 1 byte and 5 MB")
+
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(payload)) as image:
+            if image.format not in {"PNG", "JPEG", "WEBP"}:
+                raise ValueError("Brand logo must be PNG, JPEG, or WebP")
+            width, height = image.size
+            if width < 1 or height < 1 or width > 4096 or height > 4096 or width * height > 16_777_216:
+                raise ValueError("Brand logo dimensions must not exceed 4096 × 4096 pixels")
+            image.load()
+            sanitized = image.convert("RGBA")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            sanitized.save(output, format="PNG", optimize=True)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Brand logo image could not be decoded safely") from exc
+
+
 def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[str, Any]) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{32}", job_id) or not re.fullmatch(r"clip-[0-9]{2}\.mp4", filename):
         raise ValueError("Invalid clip reference")
@@ -404,6 +456,10 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
         if start < 0 or end <= start or end > duration:
             raise ValueError("Caption timestamps must fall within the original clip")
     settings["captions"] = sorted(captions, key=lambda item: (float(item["start"]), float(item["end"])))
+    logo_url = settings.pop("brand_logo_url", None)
+    if logo_url is not None and (not isinstance(logo_url, str) or not is_allowed_brand_logo_url(logo_url)):
+        raise ValueError("Brand logo must use a short-lived signed URL from the private ClipForge brand-assets bucket")
+    settings["brand_logo_filename"] = "brand-logo.png" if logo_url else None
     settings.setdefault("brand_primary_color", "#080b12")
     settings.setdefault("brand_accent_color", "#FDE047")
     settings.setdefault("brand_font_family", "Arial")
@@ -416,6 +472,12 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
     if edits_root.exists() and sum(1 for item in edits_root.iterdir() if item.is_dir()) >= 20:
         raise ValueError("This job has reached its 20 saved edit versions limit")
     edit_id = uuid.uuid4().hex
+    if logo_url:
+        try:
+            _stage_brand_logo(logo_url, edits_root / edit_id / "brand-logo.png")
+        except Exception:
+            shutil.rmtree(edits_root / edit_id, ignore_errors=True)
+            raise
     state = {
         "edit_id": edit_id,
         "job_id": job_id,
@@ -580,6 +642,7 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                 settings["transition"], float(settings["transition_duration"]),
                 placements, settings["brand_template"],
                 settings["brand_primary_color"], settings["brand_accent_color"], settings["brand_font_family"],
+                (edit_dir / "brand-logo.png") if settings.get("brand_logo_filename") == "brand-logo.png" else None,
             )
         finally:
             trimmed.unlink(missing_ok=True)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
+
+from PIL import Image
 
 import pytest
 
@@ -256,3 +259,83 @@ def test_new_job_admission_reserves_capacity_for_active_edit_renders(tmp_path, m
     job_id = jobs.create_job("https://example.com/video.mp4", tmp_path)
 
     assert captured == {"job_id": job_id, "max_active": 1, "worker": "_run_job"}
+
+
+def test_create_clip_edit_stages_brand_logo_without_persisting_signed_url(tmp_path, monkeypatch):
+    job_id, job_dir = _fixture_job(tmp_path, monkeypatch)
+    logo_url = (
+        "https://project.supabase.co/storage/v1/object/sign/brand-assets/"
+        "123e4567-e89b-12d3-a456-426614174000/brand-kit/"
+        "123e4567-e89b-12d3-a456-426614174001.png?token=short-lived"
+    )
+
+    def fake_stage(url, output):
+        assert url == logo_url
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"sanitized-png")
+
+    monkeypatch.setattr(jobs, "_stage_brand_logo", fake_stage)
+    settings = _settings()
+    settings["brand_logo_url"] = logo_url
+    state = jobs.create_clip_edit(job_id, "clip-01.mp4", tmp_path, settings)
+
+    assert state["settings"]["brand_logo_filename"] == "brand-logo.png"
+    assert "brand_logo_url" not in state["settings"]
+    assert (job_dir / "edits" / state["edit_id"] / "brand-logo.png").read_bytes() == b"sanitized-png"
+
+
+def test_create_clip_edit_rejects_untrusted_brand_logo_url(tmp_path, monkeypatch):
+    job_id, _ = _fixture_job(tmp_path, monkeypatch)
+    settings = _settings()
+    settings["brand_logo_url"] = "https://attacker.example/logo.png"
+
+    with pytest.raises(ValueError, match="private ClipForge brand-assets bucket"):
+        jobs.create_clip_edit(job_id, "clip-01.mp4", tmp_path, settings)
+
+
+def test_stage_brand_logo_decodes_and_reencodes_raster_image(tmp_path, monkeypatch):
+    logo_url = (
+        "https://project.supabase.co/storage/v1/object/sign/brand-assets/"
+        "123e4567-e89b-12d3-a456-426614174000/brand-kit/"
+        "123e4567-e89b-12d3-a456-426614174001.png?token=short-lived"
+    )
+    source = BytesIO()
+    Image.new("RGBA", (32, 24), (20, 40, 60, 128)).save(source, format="PNG")
+    payload = source.getvalue()
+
+    class FakeHeaders:
+        def get_content_type(self):
+            return "image/png"
+
+        def get(self, key):
+            return str(len(payload)) if key == "Content-Length" else None
+
+    class FakeResponse:
+        headers = FakeHeaders()
+
+        def getcode(self):
+            return 200
+
+        def read(self, limit):
+            return payload[:limit]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            assert request.full_url == logo_url
+            assert timeout == 20
+            return FakeResponse()
+
+    monkeypatch.setattr(jobs.urllib.request, "build_opener", lambda *_args: FakeOpener())
+    output = tmp_path / "edit" / "brand-logo.png"
+    jobs._stage_brand_logo(logo_url, output)
+
+    with Image.open(output) as decoded:
+        assert decoded.format == "PNG"
+        assert decoded.size == (32, 24)
+        assert decoded.mode == "RGBA"

@@ -294,7 +294,8 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                           brand_template: str = "classic",
                           brand_primary_color: str = "#080b12",
                           brand_accent_color: str = "#FDE047",
-                          brand_font_family: str = "Arial") -> Path:
+                          brand_font_family: str = "Arial",
+                          brand_logo: Path | None = None) -> Path:
     # Remotion's public/clip.mp4, props file and output path are shared by all workers.
     with _REMOTION_LOCK:
         project = Path(__file__).resolve().parents[1] / "remotion"
@@ -310,8 +311,15 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
         rendered = render_dir / "clipforge.mp4"
         broll_dir = public_dir / "broll"
         copied_broll: list[Path] = []
+        public_logo = public_dir / "brand-logo.png"
+        logo_copied = False
         try:
             shutil.copy2(source, public_media)
+            if brand_logo is not None:
+                if not brand_logo.is_file():
+                    raise PipelineError("Saved Brand Kit logo asset is unavailable")
+                shutil.copy2(brand_logo, public_logo)
+                logo_copied = True
             broll_props = []
             for overlay_index, overlay in enumerate(broll_placements or []):
                 asset_path = Path(overlay["path"])
@@ -342,6 +350,7 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                 "brandPrimaryColor": brand_primary_color,
                 "brandAccentColor": brand_accent_color,
                 "brandFontFamily": brand_font_family,
+                "brandLogoSrc": "brand-logo.png" if logo_copied else None,
             }),
                                   encoding="utf-8")
             rendered.unlink(missing_ok=True)
@@ -357,6 +366,8 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
             return output
         finally:
             public_media.unlink(missing_ok=True)
+            if logo_copied:
+                public_logo.unlink(missing_ok=True)
             for asset_path in copied_broll:
                 asset_path.unlink(missing_ok=True)
             if broll_dir.exists():
