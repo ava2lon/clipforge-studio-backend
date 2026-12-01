@@ -638,6 +638,7 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                 settings["transition"], float(settings["transition_duration"]),
                 placements, settings["brand_template"],
                 settings["brand_primary_color"], settings["brand_accent_color"], settings["brand_font_family"],
+                (edit_dir / "brand-logo.png") if settings.get("brand_logo_filename") == "brand-logo.png" else None,
             )
         finally:
             trimmed.unlink(missing_ok=True)
