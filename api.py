@@ -18,7 +18,7 @@ from renderer.jobs import (
     get_job, job_artifact, render_clip_edit, retry_job, runtime_metrics,
 )
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
-from renderer.security import is_allowed_supabase_storage_url
+from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
 _JOB_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
@@ -66,6 +66,7 @@ class ClipEditRequest(BaseModel):
     brand_primary_color: str = Field(default="#080b12", pattern=r"^#[0-9a-fA-F]{6}$")
     brand_accent_color: str = Field(default="#FDE047", pattern=r"^#[0-9a-fA-F]{6}$")
     brand_font_family: Literal["Arial", "Inter", "Georgia", "Verdana", "Impact"] = "Arial"
+    brand_logo_url: HttpUrl | None = Field(default=None, description="Short-lived signed URL for an owner-scoped private Brand Kit raster logo")
 
 
 class ProbeRequest(BaseModel):
@@ -242,9 +243,17 @@ def save_clip_edit(job_id: str, filename: str, request: ClipEditRequest,
     _authorize(x_api_key)
     _validate_job_id(job_id)
     settings = request.model_dump()
+    if request.brand_logo_url is not None:
+        logo_url = str(request.brand_logo_url)
+        if not is_allowed_brand_logo_url(logo_url):
+            raise HTTPException(status_code=400, detail="Brand logo must be a short-lived signed URL from the private ClipForge brand-assets bucket.")
+        settings["brand_logo_url"] = logo_url
+    else:
+        settings.pop("brand_logo_url", None)
     try:
         state = create_clip_edit(job_id, filename, WORKDIR, settings)
-        return {key: value for key, value in state.items() if key != "settings"} | {"settings": settings}
+        safe_settings = {key: value for key, value in state.get("settings", {}).items() if key != "brand_logo_url"}
+        return {key: value for key, value in state.items() if key != "settings"} | {"settings": safe_settings}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
