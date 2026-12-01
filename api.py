@@ -63,6 +63,9 @@ class ClipEditRequest(BaseModel):
     transition: Literal["none", "fade"] = "none"
     transition_duration: float = Field(default=0.5, ge=0.0, le=1.5)
     brand_template: Literal["classic", "creator", "clean", "neon"] = "classic"
+    brand_primary_color: str = Field(default="#080b12", pattern=r"^#[0-9a-fA-F]{6}$")
+    brand_accent_color: str = Field(default="#FDE047", pattern=r"^#[0-9a-fA-F]{6}$")
+    brand_font_family: Literal["Arial", "Inter", "Georgia", "Verdana", "Impact"] = "Arial"
 
 
 class ProbeRequest(BaseModel):
