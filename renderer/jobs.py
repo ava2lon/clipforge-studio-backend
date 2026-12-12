@@ -20,6 +20,7 @@ from typing import Any
 
 from renderer.job_store import JobStore
 from renderer.pipeline import PipelineError, _clean_audio, _render_with_remotion, analyze_and_extract, probe_media
+from renderer.highlights import SCORE_DISCLAIMER, load_score_weights, normalized_weights, resolve_selection_config, validate_clip_config, validate_score_weights
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer.ingestion import download_direct_mp4, download_social_video, ensure_supported_ingestion_source
 
@@ -126,7 +127,15 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                max_source_duration_seconds: float | None = None,
                quota_managed: bool = False,
                broll_assets: list[dict[str, Any]] | None = None,
-               client_job_id: str | None = None) -> str:
+               client_job_id: str | None = None,
+               target_duration_seconds: float | None = None,
+               min_clip_seconds: float | None = None,
+               max_clip_seconds: float | None = None,
+               max_clips: int | None = None,
+               score_weights: dict[str, float] | None = None) -> str:
+    validate_clip_config(min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips)
+    if score_weights is not None:
+        validate_score_weights(score_weights)
     if client_job_id is not None and not _JOB_ID_PATTERN.fullmatch(client_job_id):
         raise ValueError("Client job ID must be 32 lowercase hexadecimal characters")
 
@@ -160,6 +169,11 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                     {"filename": f"asset-{index:02d}.mp4", "keywords": asset.get("keywords", [])}
                     for index, asset in enumerate(broll_assets or [], 1)
                 ],
+                "target_duration_seconds": target_duration_seconds,
+                "min_clip_seconds": min_clip_seconds,
+                "max_clip_seconds": max_clip_seconds,
+                "max_clips": max_clips,
+                "score_weights": score_weights,
             }), encoding="utf-8")
             os.replace(options_tmp, job_dir / "clipforge-options.json")
             with _EDIT_LOCK:
@@ -226,7 +240,12 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
              audio_cleanup: bool | None = None, transition: str | None = None,
              transition_duration: float | None = None,
              broll_assets: list[dict[str, Any]] | None = None,
-             max_source_duration_seconds: float | None = None) -> None:
+             max_source_duration_seconds: float | None = None,
+             target_duration_seconds: float | None = None,
+             min_clip_seconds: float | None = None,
+             max_clip_seconds: float | None = None,
+             max_clips: int | None = None,
+             score_weights: dict[str, Any] | None = None) -> None:
     source_duration_seconds: float | None = None
     try:
         source = job_dir / "source.media"
@@ -241,7 +260,7 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             partial = job_dir / "source.media.part"
             _download(url, partial)
             os.replace(partial, source)
-        if clip_prompt is None or aspect_ratio is None or caption_style is None or caption_position is None or audio_cleanup is None or transition is None or transition_duration is None or broll_assets is None or max_source_duration_seconds is None:
+        if clip_prompt is None or aspect_ratio is None or caption_style is None or caption_position is None or audio_cleanup is None or transition is None or transition_duration is None or broll_assets is None or max_source_duration_seconds is None or target_duration_seconds is None or min_clip_seconds is None or max_clip_seconds is None or max_clips is None or score_weights is None:
             options_path = job_dir / "clipforge-options.json"
             if options_path.is_file():
                 try:
@@ -265,14 +284,39 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                         max_source_duration_seconds = float(saved_max_duration) if saved_max_duration is not None else None
                     if broll_assets is None:
                         broll_assets = options.get("broll_assets") or []
+                    # Missing keys (option files written before Phase 1) default to None.
+                    if target_duration_seconds is None:
+                        saved_target = options.get("target_duration_seconds")
+                        target_duration_seconds = float(saved_target) if saved_target is not None else None
+                    if min_clip_seconds is None:
+                        saved_min = options.get("min_clip_seconds")
+                        min_clip_seconds = float(saved_min) if saved_min is not None else None
+                    if max_clip_seconds is None:
+                        saved_max_clip = options.get("max_clip_seconds")
+                        max_clip_seconds = float(saved_max_clip) if saved_max_clip is not None else None
+                    if max_clips is None:
+                        saved_max_clips = options.get("max_clips")
+                        max_clips = int(saved_max_clips) if saved_max_clips is not None else None
+                    if score_weights is None:
+                        saved_weights = options.get("score_weights")
+                        score_weights = saved_weights if isinstance(saved_weights, dict) else None
                 except (OSError, ValueError, TypeError):
                     clip_prompt = None
+                    target_duration_seconds = min_clip_seconds = max_clip_seconds = None
+                    max_clips = None
+                    score_weights = None
         aspect_ratio = aspect_ratio or "9:16"
         caption_style = caption_style or "karaoke"
         caption_position = caption_position or "bottom"
         audio_cleanup = True if audio_cleanup is None else bool(audio_cleanup)
         transition = transition or "none"
         transition_duration = 0.5 if transition_duration is None else float(transition_duration)
+        try:
+            validate_clip_config(min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips)
+            if score_weights is not None:
+                validate_score_weights(score_weights)
+        except ValueError as exc:
+            raise PipelineError(str(exc)) from exc
         broll_assets = broll_assets or []
         staged_broll: list[dict[str, Any]] = []
         if broll_assets:
@@ -319,7 +363,10 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
         ), clip_prompt=clip_prompt, aspect_ratio=aspect_ratio,
             caption_style=caption_style, caption_position=caption_position, audio_cleanup=audio_cleanup,
             transition=transition, transition_duration=transition_duration,
-            broll_assets=staged_broll)
+            broll_assets=staged_broll, score_weights=score_weights,
+            target_duration_seconds=target_duration_seconds,
+            min_clip_seconds=min_clip_seconds, max_clip_seconds=max_clip_seconds,
+            max_clips=max_clips)
         if not results:
             raise PipelineError("No suitable speech-led clips were found in this source")
         _set(job_id, metrics={"progress": 92, "stage": "Packaging clips"})
@@ -331,8 +378,11 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             "analysis": {"transcription": "WhisperX", "scene_detection": "PySceneDetect",
                          "auto_editor_silence_analysis": all(
                              x["silence_analysis"] == "Auto-Editor" for x in results
-                         ), "selection": "explainable 0-100 heuristic score: speech density, hook strength, context completeness, ending strength, scene alignment, audio activity, and optional prompt relevance",
+                         ), "selection": "explainable 0-100 heuristic score: speech density, hook strength, emotional intensity, information value, context completeness, standalone context, ending strength, scene alignment, audio activity, duration suitability, and optional prompt relevance",
                          "clip_prompt": clip_prompt or None, "aspect_ratio": aspect_ratio,
+                         "scoring": {"disclaimer": SCORE_DISCLAIMER,
+                                     "weights": normalized_weights(load_score_weights(score_weights)),
+                                     "clip_config": {**{k: getattr(resolve_selection_config(source_duration_seconds, min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips), k) for k in ("min_seconds", "max_seconds", "target_seconds", "max_clips")}}},
                          "caption_style": caption_style, "caption_position": caption_position,
                          "audio_cleanup": "FFmpeg high-pass/low-pass filtering, spectral denoise and loudness normalization" if audio_cleanup else "disabled",
                          "rendering": "Remotion captions and FFmpeg encoding"},

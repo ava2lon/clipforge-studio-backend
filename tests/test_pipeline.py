@@ -49,8 +49,10 @@ def test_rank_candidates_exposes_explainable_score_factors():
     assert 0 <= clip["virality_score"] <= 100
     assert clip["score"] == clip["virality_score"]
     assert set(clip["score_factors"]) == {
-        "speech_density", "hook_strength", "context_completeness",
-        "ending_strength", "scene_alignment", "audio_activity", "prompt_relevance"
+        "speech_density", "hook_strength", "emotional_intensity",
+        "information_value", "context_completeness", "standalone_context",
+        "ending_strength", "scene_alignment", "audio_activity",
+        "duration_suitability", "prompt_relevance"
     }
     assert clip["score"] == round(sum(clip["score_factors"].values()), 1)
 

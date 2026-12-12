@@ -110,7 +110,10 @@ def test_clip_submission_passes_stable_client_job_id(monkeypatch):
     )
     assert response.status_code == 202
     assert response.json()["job_id"] == "f" * 32
-    assert captured["args"][-1] == "f" * 32
+    # client_job_id remains at its historical position; Phase 1 selection
+    # arguments are appended after it.
+    assert captured["args"][10] == "f" * 32
+    assert captured["args"][-5:] == (None, None, None, None, None)
 
 
 def test_clip_submission_rejects_invalid_client_job_id(monkeypatch):
@@ -152,7 +155,7 @@ def test_clip_submission_accepts_caption_presets(monkeypatch):
         },
     )
     assert response.status_code == 202
-    assert captured["args"][-9:] == ("minimal", "top", True, "none", 0.5, None, True, [], None)
+    assert captured["args"][-14:-5] == ("minimal", "top", True, "none", 0.5, None, True, [], None)
 
 
 def test_clip_submission_rejects_unknown_caption_preset(monkeypatch):
@@ -183,7 +186,7 @@ def test_clip_submission_can_disable_audio_cleanup(monkeypatch):
     )
     assert response.status_code == 202
     assert captured["args"][4] is False
-    assert captured["args"][-6:] == ("none", 0.5, None, True, [], None)
+    assert captured["args"][-11:-5] == ("none", 0.5, None, True, [], None)
 
 
 def test_clip_submission_accepts_signed_project_broll_assets(monkeypatch):
@@ -207,7 +210,7 @@ def test_clip_submission_accepts_signed_project_broll_assets(monkeypatch):
         },
     )
     assert response.status_code == 202, response.text
-    assert captured["args"][-2] == [{
+    assert captured["args"][9] == [{
         "url": "https://project.supabase.co/storage/v1/object/sign/source-ingestion-buffers/user/project/broll/a.mp4?token=test",
         "keywords": ["office", "team"],
     }]
