@@ -1,0 +1,296 @@
+"""Model orchestration layer (Phase 6, Step 8).
+
+Provider-independent task routing with:
+- a deterministic local provider (always available, no external calls),
+- an optional OpenAI-compatible HTTP provider (enabled only when
+  ``CLIPFORGE_AI_API_KEY`` is set; per-task model via env),
+- bounded retries with backoff on transient HTTP failures,
+- structured-output validation with fallback to the local provider,
+- content+config-hash caching (memory, plus optional disk directory) so
+  unchanged clips are never re-analysed,
+- a per-call ledger: latency always; token counts when the provider
+  returns them; cost only when pricing env is configured (else ``None`` —
+  costs are never invented).
+
+Credentials live only in server environment variables.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from renderer.metadata_gen import generate_local_metadata, validate_generated_metadata
+
+TASK_METADATA = "metadata"
+TASK_SUMMARY = "summarize"
+
+
+@dataclass
+class ModelCallRecord:
+    task: str
+    provider: str
+    model: str | None
+    latency_ms: float
+    cache_hit: bool = False
+    fallback_used: bool = False
+    success: bool = True
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    cost_usd: float | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task": self.task,
+            "provider": self.provider,
+            "model": self.model,
+            "latency_ms": round(self.latency_ms, 2),
+            "cache_hit": self.cache_hit,
+            "fallback_used": self.fallback_used,
+            "success": self.success,
+            "tokens_in": self.tokens_in,
+            "tokens_out": self.tokens_out,
+            "cost_usd": self.cost_usd,
+            "error": self.error,
+        }
+
+
+@dataclass
+class Orchestrator:
+    cache_dir: Path | None = None
+    sleep: Callable[[float], None] = time.sleep
+    _cache: dict[str, Any] = field(default_factory=dict)
+    ledger: list[ModelCallRecord] = field(default_factory=list)
+
+    # -- configuration -----------------------------------------------------
+    @property
+    def http_configured(self) -> bool:
+        return bool(os.getenv("CLIPFORGE_AI_API_KEY", "").strip())
+
+    def _model_for_task(self, task: str) -> str:
+        env_key = f"CLIPFORGE_AI_MODEL_{task.upper()}"
+        return os.getenv(env_key) or os.getenv("CLIPFORGE_AI_MODEL", "gpt-4o-mini")
+
+    def _base_url(self) -> str:
+        return (os.getenv("CLIPFORGE_AI_BASE_URL", "https://api.openai.com/v1") or "https://api.openai.com/v1").rstrip("/")
+
+    def _timeout(self) -> float:
+        try:
+            return max(1.0, float(os.getenv("CLIPFORGE_AI_TIMEOUT_SECONDS", "30")))
+        except ValueError:
+            return 30.0
+
+    def _price_per_1k(self) -> tuple[float, float] | None:
+        raw_in = os.getenv("CLIPFORGE_AI_PRICE_IN_PER_1K")
+        raw_out = os.getenv("CLIPFORGE_AI_PRICE_OUT_PER_1K")
+        if raw_in is None or raw_out is None:
+            return None
+        try:
+            return float(raw_in), float(raw_out)
+        except ValueError:
+            return None
+
+    def providers_status(self) -> dict[str, Any]:
+        return {
+            "http_configured": self.http_configured,
+            "local_provider": "local-extractive (deterministic, no external calls)",
+            "tasks": {
+                TASK_METADATA: self._model_for_task(TASK_METADATA) if self.http_configured else "local-extractive",
+                TASK_SUMMARY: self._model_for_task(TASK_SUMMARY) if self.http_configured else "local-extractive",
+            },
+            "cache_dir_configured": self.cache_dir is not None,
+        }
+
+    # -- caching -----------------------------------------------------------
+    @staticmethod
+    def cache_key(material: Mapping[str, Any]) -> str:
+        canonical = json.dumps(material, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _cache_get(self, key: str) -> Any | None:
+        if key in self._cache:
+            return self._cache[key]
+        if self.cache_dir is not None:
+            path = self.cache_dir / f"{key}.json"
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+                self._cache[key] = value
+                return value
+            except (OSError, ValueError):
+                return None
+        return None
+
+    def _cache_put(self, key: str, value: Any) -> None:
+        self._cache[key] = value
+        if self.cache_dir is not None:
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                (self.cache_dir / f"{key}.json").write_text(json.dumps(value), encoding="utf-8")
+            except OSError:
+                pass
+
+    # -- HTTP provider -----------------------------------------------------
+    def _http_complete_json(self, task: str, prompt_payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        system = (
+            "You generate short-form clip metadata as strict JSON with keys: "
+            "title, hook, description, hashtags, topics. Titles and hooks must reuse "
+            "words from the transcript; never invent quotations."
+        )
+        body = {
+            "model": self._model_for_task(task),
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(prompt_payload)},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+        }
+        request = urllib.request.Request(
+            f"{self._base_url()}/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {os.getenv('CLIPFORGE_AI_API_KEY', '')}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        last_error: Exception | None = None
+        for attempt in range(3):  # bounded: initial + 2 retries
+            try:
+                with urllib.request.urlopen(request, timeout=self._timeout()) as response:
+                    raw = json.loads(response.read().decode("utf-8"))
+                content = raw["choices"][0]["message"]["content"]
+                parsed = json.loads(content)
+                usage = raw.get("usage") or {}
+                return parsed, usage
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    raise
+            except (TimeoutError, urllib.error.URLError) as exc:
+                last_error = exc
+                if attempt == 2:
+                    raise
+            self.sleep(min(4.0, 0.5 * (2 ** attempt)))
+        raise RuntimeError(f"AI provider call failed: {last_error}")
+
+    # -- tasks -------------------------------------------------------------
+    def generate_metadata(
+        self,
+        transcript: str,
+        *,
+        duration: float = 0.0,
+        audience_scores: Mapping[str, float] | None = None,
+        narrative_type: str | None = None,
+        tone: str | None = None,
+        aspect_ratio: str | None = None,
+        content_id: str = "",
+    ) -> dict[str, Any]:
+        """Generate validated clip metadata via HTTP (if configured) with local fallback."""
+        started = time.perf_counter()
+        key_material = {
+            "task": TASK_METADATA,
+            "content_id": content_id,
+            "transcript_sha256": hashlib.sha256((transcript or "").encode("utf-8")).hexdigest(),
+            "tone": tone or "neutral",
+            "aspect_ratio": aspect_ratio or "",
+            "model": self._model_for_task(TASK_METADATA) if self.http_configured else "local",
+        }
+        key = self.cache_key(key_material)
+        cached = self._cache_get(key)
+        if cached is not None:
+            self.ledger.append(ModelCallRecord(
+                task=TASK_METADATA, provider="cache", model=None,
+                latency_ms=(time.perf_counter() - started) * 1000, cache_hit=True,
+            ))
+            return cached
+
+        fallback_used = False
+        if self.http_configured:
+            call_started = time.perf_counter()
+            try:
+                parsed, usage = self._http_complete_json(TASK_METADATA, {
+                    "transcript": transcript[:6000],
+                    "tone": tone or "neutral",
+                    "duration_seconds": duration,
+                })
+                candidate = dict(generate_local_metadata(
+                    transcript, duration=duration, audience_scores=audience_scores,
+                    narrative_type=narrative_type, tone=tone, aspect_ratio=aspect_ratio,
+                ))
+                for field_name in ("title", "hook", "description", "hashtags", "topics"):
+                    if isinstance(parsed.get(field_name), (str, list)):
+                        candidate[field_name] = parsed[field_name]
+                candidate["generation"] = {
+                    "provider": "http",
+                    "model": self._model_for_task(TASK_METADATA),
+                    "duration_seconds": round(float(duration), 3) if duration else None,
+                }
+                validation = validate_generated_metadata(candidate, transcript)
+                if validation["valid"]:
+                    tokens_in = usage.get("prompt_tokens")
+                    tokens_out = usage.get("completion_tokens")
+                    pricing = self._price_per_1k()
+                    cost = None
+                    if pricing is not None and isinstance(tokens_in, int) and isinstance(tokens_out, int):
+                        cost = round(tokens_in / 1000 * pricing[0] + tokens_out / 1000 * pricing[1], 6)
+                    self.ledger.append(ModelCallRecord(
+                        task=TASK_METADATA, provider="http", model=self._model_for_task(TASK_METADATA),
+                        latency_ms=(time.perf_counter() - call_started) * 1000,
+                        tokens_in=tokens_in if isinstance(tokens_in, int) else None,
+                        tokens_out=tokens_out if isinstance(tokens_out, int) else None,
+                        cost_usd=cost,
+                    ))
+                    self._cache_put(key, candidate)
+                    return candidate
+                fallback_used = True
+                self.ledger.append(ModelCallRecord(
+                    task=TASK_METADATA, provider="http", model=self._model_for_task(TASK_METADATA),
+                    latency_ms=(time.perf_counter() - call_started) * 1000,
+                    success=False, fallback_used=True,
+                    error="structured output failed fidelity validation: " + "; ".join(validation["errors"][:2]),
+                ))
+            except Exception as exc:  # provider failure -> deterministic local fallback
+                fallback_used = True
+                self.ledger.append(ModelCallRecord(
+                    task=TASK_METADATA, provider="http", model=self._model_for_task(TASK_METADATA),
+                    latency_ms=(time.perf_counter() - call_started) * 1000,
+                    success=False, fallback_used=True, error=str(exc)[:300],
+                ))
+
+        result = generate_local_metadata(
+            transcript, duration=duration, audience_scores=audience_scores,
+            narrative_type=narrative_type, tone=tone, aspect_ratio=aspect_ratio,
+        )
+        validation = validate_generated_metadata(result, transcript)
+        result["generation"]["validation"] = validation
+        if not self.http_configured or fallback_used:
+            self.ledger.append(ModelCallRecord(
+                task=TASK_METADATA, provider="local-extractive", model=None,
+                latency_ms=(time.perf_counter() - started) * 1000,
+                fallback_used=fallback_used,
+            ))
+        self._cache_put(key, result)
+        return result
+
+    def ledger_summary(self) -> dict[str, Any]:
+        costs = [r.cost_usd for r in self.ledger if r.cost_usd is not None]
+        return {
+            "calls": len(self.ledger),
+            "fallbacks": sum(1 for r in self.ledger if r.fallback_used),
+            "failures": sum(1 for r in self.ledger if not r.success),
+            "cache_hits": sum(1 for r in self.ledger if r.cache_hit),
+            "total_latency_ms": round(sum(r.latency_ms for r in self.ledger), 2),
+            "tokens_in": sum(r.tokens_in or 0 for r in self.ledger) or None,
+            "tokens_out": sum(r.tokens_out or 0 for r in self.ledger) or None,
+            "cost_usd_total": round(sum(costs), 6) if costs else None,
+            "cost_note": "null when provider pricing is not configured; costs are never estimated silently",
+            "records": [r.to_dict() for r in self.ledger],
+        }

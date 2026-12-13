@@ -15,10 +15,12 @@ from pydantic import BaseModel, Field, HttpUrl, model_validator
 from renderer.capabilities import collect_capabilities
 from renderer.jobs import (
     clip_edit_artifact, create_clip_edit, create_job, get_clip_edit, list_clip_edits,
-    get_job, job_artifact, render_clip_edit, retry_job, runtime_metrics,
+    get_job, job_artifact, regenerate_clip_metadata, render_clip_edit, retry_job, runtime_metrics,
 )
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
 from renderer.highlights import validate_clip_config, validate_score_weights
+from renderer.intelligence import AUDIENCES
+from renderer.orchestration import Orchestrator
 from renderer.render_config import validate_broll_placements
 from renderer.export_presets import list_export_presets, validate_export_preset_for_edit
 from renderer.feedback import DEFAULT_MAX_ADJUSTMENT, DEFAULT_MIN_POSTS_PER_PLATFORM, FeedbackConfig, evaluate_feedback
@@ -55,6 +57,9 @@ class ClipRequest(BaseModel):
     max_clip_seconds: float | None = Field(default=None, gt=0, le=600, description="Optional maximum clip duration in seconds")
     max_clips: int | None = Field(default=None, ge=1, le=20, description="Optional maximum number of clips to return")
     score_weights: dict[str, float] | None = Field(default=None, description="Optional partial scoring weights by factor name; unknown factors are rejected")
+    # Phase 6 additive audience/tone context; omitted values keep legacy behaviour.
+    audience: Literal["entrepreneurs", "business_professionals", "students", "creators", "technology", "entertainment"] | None = Field(default=None, description="Optional target audience used only to adjust clip selection order; the Phase 1 score is unchanged")
+    tone: Literal["informative", "entertaining", "motivational", "neutral"] | None = Field(default=None, description="Optional tone for generated clip metadata")
 
     @model_validator(mode="after")
     def _validate_selection(self) -> "ClipRequest":
@@ -140,6 +145,15 @@ class ProbeRequest(BaseModel):
     media_path: str = Field(..., description="Path staged inside the server job workspace")
 
 
+class MetadataRegenerateRequest(BaseModel):
+    job_id: str = Field(..., pattern=r"^[a-f0-9]{32}$", description="Worker job ID (32 lowercase hex)")
+    filename: str = Field(..., pattern=r"^clip-[0-9]{2}\.mp4$", description="Clip filename from the job manifest")
+    preset_id: str | None = Field(default=None, max_length=40, description="Optional Phase 5 export preset ID to tailor platform copy")
+    tone: Literal["informative", "entertaining", "motivational", "neutral"] | None = Field(default=None, description="Optional metadata tone")
+    title_override: str | None = Field(default=None, max_length=100, description="User-edited title; must trace to the clip transcript")
+    description_override: str | None = Field(default=None, max_length=600, description="User-edited description")
+
+
 class PerformanceRecordRequest(BaseModel):
     clip_key: str = Field(..., min_length=1, max_length=200)
     platform: str = Field(..., min_length=1, max_length=40)
@@ -205,6 +219,8 @@ def health() -> dict[str, str]:
 def capabilities() -> dict[str, Any]:
     body = collect_capabilities()
     body["export_presets"] = list_export_presets()
+    body["ai"] = Orchestrator().providers_status()
+    body["audiences"] = list(AUDIENCES)
     return body
 
 
@@ -256,14 +272,42 @@ def submit_clip(request: ClipRequest, x_api_key: str | None = Header(default=Non
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
+        # Phase 6 fields are forwarded only when supplied, so legacy call
+        # shapes (and test doubles) see exactly the pre-Phase-6 arguments.
+        audience_kwargs: dict[str, Any] = {}
+        if request.audience is not None:
+            audience_kwargs["audience"] = request.audience
+        if request.tone is not None:
+            audience_kwargs["tone"] = request.tone
         job_id = create_job(url, WORKDIR, request.clip_prompt, request.aspect_ratio, request.caption_style, request.caption_position, request.audio_cleanup, request.transition, request.transition_duration, request.max_source_duration_seconds, request.quota_managed,
                               [{"url": str(asset.url), "keywords": [keyword.strip() for keyword in asset.keywords]} for asset in request.broll_assets],
                               request.client_job_id, request.target_duration_seconds,
                               request.min_clip_seconds, request.max_clip_seconds,
-                              request.max_clips, request.score_weights)
+                              request.max_clips, request.score_weights,
+                              **audience_kwargs)
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return {"job_id": job_id, "source_type": source_type, "status_url": f"/status/{job_id}", "download_url": f"/download/{job_id}"}
+
+
+@app.post("/metadata/regenerate")
+def regenerate_metadata(request: MetadataRegenerateRequest,
+                        x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Regenerate one clip's generated metadata from the stored manifest.
+
+    Runs no video analysis; ownership/quota are enforced by the ClipForge
+    frontend proxy before this worker endpoint is called with the server key.
+    """
+    _authorize(x_api_key)
+    try:
+        return regenerate_clip_metadata(
+            request.job_id, request.filename, preset_id=request.preset_id,
+            tone=request.tone, title_override=request.title_override,
+            description_override=request.description_override)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/retry/{job_id}", status_code=202)

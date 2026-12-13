@@ -24,6 +24,7 @@ from renderer.failure_policy import classify_failure, is_retryable
 from renderer.export_presets import validate_export_preset_for_edit, validate_render_against_preset
 from renderer.pipeline import PipelineError, _clean_audio, _face_focus_keyframes, _render_with_remotion, analyze_and_extract, probe_media
 from renderer.highlights import SCORE_DISCLAIMER, load_score_weights, normalized_weights, resolve_selection_config, validate_clip_config, validate_score_weights
+from renderer.intelligence import AUDIENCES
 from renderer.render_config import ASPECT_DIMENSIONS, build_audio_filters, snap_fps, validate_broll_placements, validate_caption_settings, validate_transition_options
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer.ingestion import download_direct_mp4, download_social_video, ensure_supported_ingestion_source
@@ -97,6 +98,83 @@ def job_artifact(job_id: str) -> Path | None:
     return _STORE.artifact(job_id)
 
 
+_METADATA_TONES = ("informative", "entertaining", "motivational", "neutral")
+
+
+def regenerate_clip_metadata(job_id: str, filename: str, *, preset_id: str | None = None,
+                             tone: str | None = None, title_override: str | None = None,
+                             description_override: str | None = None) -> dict[str, Any]:
+    """Regenerate one clip's AI metadata from its stored manifest transcript.
+
+    No video analysis is re-run. User overrides must pass the same fidelity
+    validation as generated text (titles traceable to the transcript).
+    """
+    if not _JOB_ID_PATTERN.fullmatch(job_id or ""):
+        raise ValueError("Invalid job ID")
+    if not re.fullmatch(r"clip-[0-9]{2}\.mp4", filename or ""):
+        raise ValueError("Invalid clip filename")
+    if tone is not None and tone not in _METADATA_TONES:
+        raise ValueError("Unsupported metadata tone")
+    job_dir = (_WORKDIR / job_id).resolve()
+    job_dir.relative_to(_WORKDIR)
+    manifest_path = job_dir / "clipforge_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError("Clip manifest is unavailable")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    clip = next((item for item in manifest.get("clips", []) if item.get("name") == filename), None)
+    if clip is None:
+        raise FileNotFoundError("Clip not found in manifest")
+    from renderer.export_presets import list_export_presets
+    from renderer.metadata_gen import validate_generated_metadata
+    from renderer.orchestration import Orchestrator
+    aspect_ratio = str((clip.get("render") or {}).get("aspect_ratio")
+                       or (manifest.get("analysis") or {}).get("aspect_ratio") or "9:16")
+    if preset_id is not None:
+        preset = next((item for item in list_export_presets() if item.get("id") == preset_id), None)
+        if preset is None:
+            raise ValueError(f"Unknown export preset: {preset_id}")
+        aspect_ratio = str(preset.get("aspect_ratio") or aspect_ratio)
+    transcript = str(clip.get("transcript") or "")
+    intel = clip.get("intelligence") or {}
+    existing = clip.get("generated_metadata") or {}
+    tone_name = tone or existing.get("tone") or clip.get("tone")
+    orchestrator = Orchestrator(cache_dir=job_dir / "clips" / "ai-cache")
+    metadata = orchestrator.generate_metadata(
+        transcript,
+        duration=float(clip.get("duration", 0) or 0),
+        audience_scores=intel.get("audience_scores"),
+        narrative_type=(intel.get("narrative") or {}).get("type") or existing.get("narrative_type"),
+        tone=tone_name,
+        aspect_ratio=aspect_ratio,
+        content_id=f"{job_id}/{filename}",
+    )
+    metadata = dict(metadata)
+    applied: list[str] = []
+    for field_name, override in (("title", title_override), ("description", description_override)):
+        if override is None:
+            continue
+        candidate = dict(metadata)
+        candidate[field_name] = override
+        validation = validate_generated_metadata(candidate, transcript)
+        field_errors = [error for error in validation["errors"]
+                        if error.startswith(field_name) or "not present in the transcript" in error]
+        if field_errors:
+            raise ValueError(f"Invalid {field_name} override: " + "; ".join(field_errors))
+        metadata[field_name] = override
+        applied.append(field_name)
+    generation = dict(metadata.get("generation") or {})
+    if applied:
+        generation["user_overrides"] = applied
+        metadata["generation"] = generation
+    return {
+        "job_id": job_id,
+        "filename": filename,
+        "metadata": metadata,
+        "validation": validate_generated_metadata(metadata, transcript),
+        "model_usage": orchestrator.ledger_summary(),
+    }
+
+
 def retry_job(job_id: str) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{32}", job_id):
         raise ValueError("Invalid job ID")
@@ -149,10 +227,16 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                min_clip_seconds: float | None = None,
                max_clip_seconds: float | None = None,
                max_clips: int | None = None,
-               score_weights: dict[str, float] | None = None) -> str:
+               score_weights: dict[str, float] | None = None,
+               audience: str | None = None,
+               tone: str | None = None) -> str:
     validate_clip_config(min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips)
     if score_weights is not None:
         validate_score_weights(score_weights)
+    if audience is not None and audience not in AUDIENCES:
+        raise ValueError(f"Unsupported audience: {audience}")
+    if tone is not None and tone not in _METADATA_TONES:
+        raise ValueError(f"Unsupported tone: {tone}")
     if client_job_id is not None and not _JOB_ID_PATTERN.fullmatch(client_job_id):
         raise ValueError("Client job ID must be 32 lowercase hexadecimal characters")
 
@@ -191,6 +275,8 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                 "max_clip_seconds": max_clip_seconds,
                 "max_clips": max_clips,
                 "score_weights": score_weights,
+                "audience": audience,
+                "tone": tone,
             }), encoding="utf-8")
             os.replace(options_tmp, job_dir / "clipforge-options.json")
             with _EDIT_LOCK:
@@ -262,7 +348,9 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
              min_clip_seconds: float | None = None,
              max_clip_seconds: float | None = None,
              max_clips: int | None = None,
-             score_weights: dict[str, Any] | None = None) -> None:
+             score_weights: dict[str, Any] | None = None,
+             audience: str | None = None,
+             tone: str | None = None) -> None:
     source_duration_seconds: float | None = None
     try:
         source = job_dir / "source.media"
@@ -277,7 +365,7 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             partial = job_dir / "source.media.part"
             _download(url, partial)
             os.replace(partial, source)
-        if clip_prompt is None or aspect_ratio is None or caption_style is None or caption_position is None or audio_cleanup is None or transition is None or transition_duration is None or broll_assets is None or max_source_duration_seconds is None or target_duration_seconds is None or min_clip_seconds is None or max_clip_seconds is None or max_clips is None or score_weights is None:
+        if clip_prompt is None or aspect_ratio is None or caption_style is None or caption_position is None or audio_cleanup is None or transition is None or transition_duration is None or broll_assets is None or max_source_duration_seconds is None or target_duration_seconds is None or min_clip_seconds is None or max_clip_seconds is None or max_clips is None or score_weights is None or audience is None or tone is None:
             options_path = job_dir / "clipforge-options.json"
             if options_path.is_file():
                 try:
@@ -317,11 +405,19 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                     if score_weights is None:
                         saved_weights = options.get("score_weights")
                         score_weights = saved_weights if isinstance(saved_weights, dict) else None
+                    if audience is None:
+                        saved_audience = options.get("audience")
+                        audience = saved_audience if saved_audience in AUDIENCES else None
+                    if tone is None:
+                        saved_tone = options.get("tone")
+                        tone = saved_tone if saved_tone in _METADATA_TONES else None
                 except (OSError, ValueError, TypeError):
                     clip_prompt = None
                     target_duration_seconds = min_clip_seconds = max_clip_seconds = None
                     max_clips = None
                     score_weights = None
+                    audience = None
+                    tone = None
         aspect_ratio = aspect_ratio or "9:16"
         caption_style = caption_style or "karaoke"
         caption_position = caption_position or "bottom"
@@ -332,6 +428,10 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             validate_clip_config(min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips)
             if score_weights is not None:
                 validate_score_weights(score_weights)
+            if audience is not None and audience not in AUDIENCES:
+                raise ValueError(f"Unsupported audience: {audience}")
+            if tone is not None and tone not in _METADATA_TONES:
+                raise ValueError(f"Unsupported tone: {tone}")
         except ValueError as exc:
             raise PipelineError(str(exc)) from exc
         broll_assets = broll_assets or []
@@ -385,11 +485,20 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             broll_assets=staged_broll, score_weights=score_weights,
             target_duration_seconds=target_duration_seconds,
             min_clip_seconds=min_clip_seconds, max_clip_seconds=max_clip_seconds,
-            max_clips=max_clips)
+            max_clips=max_clips, audience=audience, tone=tone)
         if not results:
             raise PipelineError("No suitable speech-led clips were found in this source")
         _set(job_id, metrics={"progress": 92, "stage": "Packaging clips"})
         archive = job_dir / "clips.zip"
+        ai_intelligence: dict[str, Any] = {}
+        ai_analysis_path = clips_dir / "ai-analysis.json"
+        if ai_analysis_path.is_file():
+            try:
+                loaded_ai = json.loads(ai_analysis_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_ai, dict):
+                    ai_intelligence = loaded_ai
+            except (OSError, ValueError):
+                ai_intelligence = {}
         manifest = {
             "job_id": job_id,
             "source_duration_seconds": source_duration_seconds,
@@ -404,7 +513,8 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                                      "clip_config": {**{k: getattr(resolve_selection_config(source_duration_seconds, min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips), k) for k in ("min_seconds", "max_seconds", "target_seconds", "max_clips")}}},
                          "caption_style": caption_style, "caption_position": caption_position,
                          "audio_cleanup": "FFmpeg high-pass/low-pass filtering, spectral denoise and loudness normalization" if audio_cleanup else "disabled",
-                         "rendering": "Remotion captions and FFmpeg encoding"},
+                         "rendering": "Remotion captions and FFmpeg encoding",
+                         "intelligence": ai_intelligence},
         }
         manifest_json = json.dumps(manifest, indent=2)
         (job_dir / "clipforge_manifest.json").write_text(manifest_json, encoding="utf-8")

@@ -59,6 +59,7 @@ _STOPWORDS = {
     "moment", "moments", "statement", "statements", "part", "parts",
     "segment", "segments", "about", "that", "those", "these",
     "most", "story", "stories", "quote", "quotes", "line", "lines",
+    "strongest", "stronger", "weakest", "greatest", "top",
 }
 
 _WEAK_OPENERS = {"and", "but", "so", "because", "then", "well", "actually", "like", "also"}
@@ -128,7 +129,79 @@ _INTENT_TRIGGERS: dict[str, dict[str, Any]] = {
                      "startup", "entrepreneur", "entrepreneurship", "productivity", "how"},
         "lexicon": set(_BUSINESS_TERMS) | set(_ACTIONABLE_VERBS) | {"step", "steps", "mistake", "mistakes", "avoid", "learn", "practice"},
     },
+    "educational": {
+        "triggers": {"educational", "education", "explain", "explains", "explanation", "learning", "lesson", "lessons",
+                     "teach", "teaches", "teaching", "tutorial", "lecture", "understand", "concept", "concepts"},
+        "lexicon": (set(_INFO_MARKERS) | {"learn", "study", "understand", "concept", "lesson", "teach", "example",
+                                          "because", "reason", "means", "step", "steps", "first", "second", "finally"}),
+    },
+    "hooks": {
+        "triggers": {"hook", "hooks", "opening", "openings", "opener", "openers", "grabby", "attention"},
+        "lexicon": set(_HOOK_LEXICON) | {"imagine", "watch", "listen", "never", "warning", "secret", "mistake", "nobody"},
+    },
+    "revelation": {
+        "triggers": {"revelation", "revelations", "surprising", "surprise", "surprised", "unexpected", "twist",
+                     "reveal", "reveals", "revealed", "discovered", "discovery", "secret", "secrets"},
+        "lexicon": {"surprising", "surprised", "unexpected", "suddenly", "actually", "turns", "turned", "twist",
+                    "guess", "believe", "discovered", "realized", "realised", "secret", "secrets", "truth", "revealed"},
+    },
+    "questions": {
+        "triggers": {"question", "questions", "ask", "asks", "asked", "asking", "answer", "answers", "answered"},
+        "lexicon": {"question", "answer", "ask", "asked", "why", "how", "because", "reason", "means"},
+    },
 }
+
+# Deterministic small synonym map (Phase 6): prompt term -> transcript terms
+# that count as partial matches. Literal exact matches are never altered;
+# synonym hits are labelled in prompt explanations.
+_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "kids": ("children", "child", "baby"),
+    "kid": ("children", "child"),
+    "child": ("children", "kid", "kids"),
+    "children": ("child", "kids"),
+    "happy": ("joy", "love", "hilarious", "wonderful"),
+    "happiness": ("happy", "joy", "love"),
+    "fear": ("afraid", "scared", "worried", "terrified"),
+    "afraid": ("fear", "scared", "worried"),
+    "scared": ("afraid", "fear", "worried"),
+    "work": ("job", "career", "office"),
+    "job": ("work", "career", "office"),
+    "career": ("job", "work"),
+    "food": ("eat", "cooking", "recipe", "dinner"),
+    "cooking": ("food", "recipe", "cook", "eat"),
+    "health": ("exercise", "diet", "sleep", "healthy"),
+    "healthy": ("health", "exercise", "diet"),
+    "success": ("successful", "win", "achievement", "grow"),
+    "successful": ("success", "win"),
+    "fail": ("failure", "mistake", "wrong", "failed"),
+    "failure": ("fail", "mistake", "failed"),
+    "learn": ("study", "understand", "lesson", "learning"),
+    "learning": ("learn", "study", "lesson"),
+    "love": ("relationship", "married", "dating", "feelings"),
+    "relationship": ("love", "married", "dating"),
+    "money": ("profit", "revenue", "income", "sales"),
+    "rich": ("money", "wealth", "profit"),
+    "price": ("cost", "pricing", "charge"),
+    "pricing": ("price", "cost"),
+    "customer": ("customers", "clients", "client"),
+    "customers": ("customer", "clients"),
+    "startup": ("company", "business", "founder"),
+    "company": ("business", "startup"),
+    "idea": ("ideas", "concept"),
+    "ideas": ("idea", "concept"),
+    "problem": ("issue", "challenge", "trouble"),
+    "challenge": ("problem", "difficulty"),
+    "important": ("key", "critical", "major"),
+    "big": ("large", "huge", "major"),
+    "fast": ("quick", "quickly", "rapid"),
+    "quick": ("fast", "quickly"),
+}
+
+_UNSUPPORTED_VISUAL_RE = re.compile(
+    r"\b(find|show|locate|identify)\b[^.?]*\b(speaking|person|speaker|man|woman|face)\b"
+    r"|\bwho is (?:the )?(?:speaking|person|speaker)\b",
+    re.I,
+)
 
 
 def _finite_float(value: Any) -> float | None:
@@ -271,6 +344,8 @@ def resolve_selection_config(duration: float, min_seconds: float | None = None,
 class PromptQuery:
     literal_terms: dict[str, str] = field(default_factory=dict)  # stem -> display term
     intents: list[str] = field(default_factory=list)
+    synonym_expansions: dict[str, list[str]] = field(default_factory=dict)  # prompt stem -> transcript terms
+    unsupported_requests: list[str] = field(default_factory=list)
 
 
 def prompt_terms(prompt: str | None) -> set[str]:
@@ -290,6 +365,10 @@ def parse_prompt(prompt: str | None) -> PromptQuery:
     query = PromptQuery()
     if not prompt:
         return query
+    if _UNSUPPORTED_VISUAL_RE.search(prompt):
+        query.unsupported_requests.append(
+            "Visual person/speaker identification is not supported; matching uses transcript and measured visual presence only, never identity."
+        )
     raw_tokens = _tokens(prompt)
     raw_set = set(raw_tokens)
     raw_stems = {_stem(token) for token in raw_tokens}
@@ -306,10 +385,16 @@ def parse_prompt(prompt: str | None) -> PromptQuery:
         if (raw_set & triggers) or (raw_stems & {_stem(term) for term in triggers}):
             query.intents.append(intent)
     trigger_words = set().union(*(set(spec["triggers"]) for spec in _INTENT_TRIGGERS.values())) if _INTENT_TRIGGERS else set()
+    trigger_stems = {_stem(word) for word in trigger_words}
     for token in raw_tokens:
-        if len(token) <= 2 or token in _STOPWORDS or token in trigger_words:
+        if len(token) <= 2 or token in _STOPWORDS or token in trigger_words or _stem(token) in trigger_stems:
             continue
         query.literal_terms.setdefault(_stem(token), token)
+    for stem, display in list(query.literal_terms.items()):
+        key = display.lower()
+        expansions = _SYNONYMS.get(key) or _SYNONYMS.get(stem)
+        if expansions:
+            query.synonym_expansions[stem] = list(expansions)
     return query
 
 
@@ -437,17 +522,27 @@ def _cap_words_ratio(text: str, tokens: list[str]) -> float:
 
 
 def _intent_signal(intent: str, stem_set: set[str], token_set: set[str],
-                   emotional: float, information: float) -> tuple[float, list[str]]:
+                   emotional: float, information: float,
+                   factors: Mapping[str, float] | None = None) -> tuple[float, list[str]]:
     lexicon = _INTENT_TRIGGERS[intent].get("lexicon_stems") or {_stem(term) for term in _INTENT_TRIGGERS[intent]["lexicon"]}
     matched = sorted(lexicon & stem_set)
     count_signal = min(1.0, len(matched) / 3.0)
+    extras = factors or {}
     if intent == "emotional":
         signal = max(count_signal, emotional)
     elif intent == "actionable_business":
         signal = max(count_signal, 0.7 * information if matched else 0.0)
+    elif intent == "educational":
+        signal = max(count_signal, 0.7 * information if matched else 0.0)
     elif intent == "funny":
         laughter = len(token_set & {"ha", "haha", "hahaha", "lol", "hehe"})
         signal = max(count_signal, min(1.0, laughter / 2.0))
+    elif intent == "hooks":
+        signal = max(count_signal, 0.85 * float(extras.get("hook_strength", 0.0)))
+    elif intent == "questions":
+        signal = max(count_signal, float(extras.get("question_presence", 0.0)))
+    elif intent == "revelation":
+        signal = max(count_signal, 0.5 * float(extras.get("emotional_intensity", emotional))) if matched else 0.0
     else:  # controversial
         signal = count_signal
     return _clamp01(signal), matched
@@ -585,30 +680,56 @@ def _score_window(units: list[dict[str, Any]], start: float, end: float,
     prompt_info: dict[str, Any] = {
         "prompt_match": 1.0, "prompt_terms_matched": [], "prompt_intents": list(query.intents),
         "prompt_explanation": [], "prompt_relevance_norm": 0.5,
+        "prompt_synonyms_matched": [], "prompt_unsupported_requests": list(query.unsupported_requests),
     }
     if query.literal_terms or query.intents:
         matched_stems = [stem for stem in query.literal_terms if stem in stem_set]
         matched_display = sorted(query.literal_terms[stem] for stem in matched_stems)
         literal_ratio = (len(matched_stems) / len(query.literal_terms)) if query.literal_terms else 0.0
+        # Synonym expansion (Phase 6): partial credit only for prompt terms
+        # with no literal stem match; labelled, never silently conflated.
+        synonym_hits: list[str] = []
+        synonym_stems: list[str] = []
+        for stem_key, display in sorted(query.literal_terms.items()):
+            if stem_key in stem_set:
+                continue
+            for expansion in query.synonym_expansions.get(stem_key, []):
+                if _stem(expansion) in stem_set:
+                    synonym_hits.append(f"{display} ~ {expansion}")
+                    synonym_stems.append(stem_key)
+                    break
+        synonym_ratio = (len(set(synonym_stems)) / len(query.literal_terms)) if query.literal_terms else 0.0
+        question_presence = _clamp01(min(1.0, text.count("?") * 0.6)
+                                     + (0.3 if token_set & {"question", "answer", "ask"} else 0.0))
+        intent_factors = {
+            "hook_strength": hook_strength,
+            "emotional_intensity": emotional_intensity,
+            "information_value": information_value,
+            "question_presence": question_presence,
+        }
         intent_signals: dict[str, float] = {}
         intent_evidence: dict[str, list[str]] = {}
         for intent in query.intents:
-            signal, evidence = _intent_signal(intent, stem_set, token_set, emotional_intensity, information_value)
+            signal, evidence = _intent_signal(intent, stem_set, token_set, emotional_intensity, information_value, intent_factors)
             intent_signals[intent] = signal
             intent_evidence[intent] = evidence
         max_intent = max(intent_signals.values(), default=0.0)
         if query.literal_terms and query.intents:
-            relevance = 0.55 * literal_ratio + 0.45 * max_intent
-            passes = literal_ratio > 0
+            relevance = 0.55 * max(literal_ratio, 0.5 * synonym_ratio) + 0.45 * max_intent
+            passes = literal_ratio > 0 or synonym_ratio > 0
         elif query.literal_terms:
-            relevance = literal_ratio
-            passes = literal_ratio > 0
+            relevance = max(literal_ratio, 0.5 * synonym_ratio) if literal_ratio == 0 else literal_ratio
+            passes = literal_ratio > 0 or synonym_ratio > 0
         else:
             relevance = max_intent
             passes = max_intent > 0
+        prompt_match_value = literal_ratio if query.literal_terms else max_intent
+        if query.literal_terms and literal_ratio == 0 and synonym_ratio > 0:
+            prompt_match_value = 0.5 * synonym_ratio
         prompt_info.update({
-            "prompt_match": round(literal_ratio if query.literal_terms else max_intent, 3),
+            "prompt_match": round(prompt_match_value, 3),
             "prompt_terms_matched": matched_display,
+            "prompt_synonyms_matched": synonym_hits,
             "prompt_relevance_norm": _clamp01(relevance),
             "_passes_prompt": passes,
             "_intent_signals": intent_signals,
@@ -617,6 +738,8 @@ def _score_window(units: list[dict[str, Any]], start: float, end: float,
         explanation: list[str] = []
         if matched_display:
             explanation.append("matched topic terms: " + ", ".join(matched_display))
+        if synonym_hits:
+            explanation.append("synonym matches: " + ", ".join(synonym_hits))
         for intent in query.intents:
             evidence = intent_evidence.get(intent) or []
             if evidence:
@@ -655,12 +778,31 @@ def _score_window(units: list[dict[str, Any]], start: float, end: float,
     return factors, prompt_info, extras
 
 
+_TONES = ("informative", "entertaining", "motivational", "neutral")
+
+
+def audience_weight_points() -> float:
+    """Configurable audience adjustment magnitude (points, default 6)."""
+    raw = os.getenv("CLIPFORGE_AUDIENCE_WEIGHT_POINTS", "").strip()
+    if not raw:
+        return 6.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 6.0
+    if not math.isfinite(value):
+        return 6.0
+    return max(0.0, min(20.0, value))
+
+
 def rank_candidates(segments: Iterable[Any], scenes: Sequence[float], duration: float,
                     active_ranges: Sequence[tuple[float, float]] | None = None,
                     prompt: str | None = None,
                     weights: Mapping[str, float] | None = None,
                     min_seconds: float | None = None, max_seconds: float | None = None,
                     target_seconds: float | None = None, max_clips: int | None = None
+                    , audience: str | None = None, tone: str | None = None,
+                    aspect_ratio: str | None = None
                     ) -> list[dict[str, Any]]:
     """Generate, score and deterministically rank highlight candidates.
 
@@ -668,9 +810,23 @@ def rank_candidates(segments: Iterable[Any], scenes: Sequence[float], duration: 
     clip length. Ranking is score-descending with deterministic tie-breaks;
     selection then suppresses temporal overlaps and near-duplicate
     transcripts (token Jaccard >= 0.85), and returns clips in time order.
+
+    Phase 6: optional ``audience``/``tone``/``aspect_ratio``. Audience never
+    changes the Phase 1 ``score`` field; its adjustment (reported separately
+    as ``audience_adjustment``) only influences selection order, and is 0
+    when no audience is given, preserving legacy behaviour exactly.
     """
     duration_value = _finite_float(duration)
     if duration_value is None or duration_value <= 0:
+        return []
+    # Import here to avoid a module-load cycle (intelligence imports helpers
+    # from this module).
+    from renderer.intelligence import AUDIENCES, build_clip_intelligence
+    if audience is not None and audience not in AUDIENCES:
+        return []
+    if tone is not None and tone not in _TONES:
+        return []
+    if aspect_ratio is not None and aspect_ratio not in ("9:16", "1:1", "16:9"):
         return []
     try:
         validate_clip_config(min_seconds, max_seconds, target_seconds, max_clips)
@@ -758,6 +914,26 @@ def rank_candidates(segments: Iterable[Any], scenes: Sequence[float], duration: 
                         "text": str(win_unit["text"]),
                     })
             caption_items = [item for item in caption_items if item["end"] > item["start"]]
+            intelligence = build_clip_intelligence(
+                text=extras["text"],
+                factors=factors,
+                first_text=str(window_units[0]["text"]) if window_units else "",
+                last_text=str(window_units[-1]["text"]) if window_units else "",
+                longest_gap=float(extras["longest_gap_seconds"]),
+                has_word_timestamps=any(bool(unit.get("words")) for unit in window_units),
+                has_speakers=bool(extras["speaker_labels"]),
+                has_speaker_changes=int(extras["speaker_change_count"]) > 0,
+                has_scenes=bool(valid_scenes),
+                speaker_labels=extras["speaker_labels"],
+                speaker_change_count=int(extras["speaker_change_count"]),
+                aspect_ratio=aspect_ratio,
+                duration=round(end_r - start_r, 2),
+            )
+            if audience is not None:
+                audience_score = float(intelligence["audience_scores"].get(audience, 0.0))
+                audience_adjustment = round(audience_weight_points() * (audience_score - 0.5) * 2.0, 2)
+            else:
+                audience_adjustment = 0.0
             candidates.append({
                 "start": start_r, "end": end_r,
                 "duration": round(end_r - start_r, 2),
@@ -773,6 +949,8 @@ def rank_candidates(segments: Iterable[Any], scenes: Sequence[float], duration: 
                 "score_explanation": explanation,
                 "prompt_match": prompt_info["prompt_match"],
                 "prompt_terms_matched": prompt_info["prompt_terms_matched"],
+                "prompt_synonyms_matched": prompt_info.get("prompt_synonyms_matched", []),
+                "prompt_unsupported_requests": prompt_info.get("prompt_unsupported_requests", []),
                 "prompt_intents": prompt_info["prompt_intents"],
                 "prompt_explanation": prompt_info["prompt_explanation"],
                 "active_ratio": extras["active_ratio"],
@@ -781,11 +959,17 @@ def rank_candidates(segments: Iterable[Any], scenes: Sequence[float], duration: 
                 "longest_gap_seconds": extras["longest_gap_seconds"],
                 "transcript": extras["text"][:3000],
                 "captions": caption_items,
+                "intelligence": intelligence,
+                "confidence": intelligence["confidence"],
+                "audience": audience,
+                "audience_adjustment": audience_adjustment,
+                "tone": tone,
                 "_stem_set": extras["stem_set"],
                 "_prompt_relevance_norm": factors["prompt_relevance"],
+                "_rank_score": round(score + audience_adjustment, 4),
             })
 
-    candidates.sort(key=lambda item: (-item["score"], -item["_prompt_relevance_norm"],
+    candidates.sort(key=lambda item: (-item["_rank_score"], -item["score"], -item["_prompt_relevance_norm"],
                                       item["start"], item["end"], item["transcript"]))
     selected: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -808,4 +992,5 @@ def rank_candidates(segments: Iterable[Any], scenes: Sequence[float], duration: 
     for candidate in selected:
         candidate.pop("_stem_set", None)
         candidate.pop("_prompt_relevance_norm", None)
+        candidate.pop("_rank_score", None)
     return sorted(selected, key=lambda item: (item["start"], item["end"], item["transcript"]))
