@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from renderer.capabilities import collect_capabilities
 from renderer.jobs import (
@@ -18,6 +18,7 @@ from renderer.jobs import (
     get_job, job_artifact, render_clip_edit, retry_job, runtime_metrics,
 )
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
+from renderer.highlights import validate_clip_config, validate_score_weights
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
@@ -45,6 +46,20 @@ class ClipRequest(BaseModel):
     client_job_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", description="Stable ClipForge job ID used to make submission retries idempotent")
     quota_managed: bool = Field(default=False, description="Marks jobs whose retry and billing lifecycle is controlled by ClipForge")
     broll_assets: list[BrollAssetRequest] = Field(default_factory=list, max_length=3)
+    # Phase 1 additive selection controls; omitted values keep prior behaviour.
+    target_duration_seconds: float | None = Field(default=None, gt=0, le=600, description="Optional preferred clip duration in seconds")
+    min_clip_seconds: float | None = Field(default=None, gt=0, le=600, description="Optional minimum clip duration in seconds")
+    max_clip_seconds: float | None = Field(default=None, gt=0, le=600, description="Optional maximum clip duration in seconds")
+    max_clips: int | None = Field(default=None, ge=1, le=20, description="Optional maximum number of clips to return")
+    score_weights: dict[str, float] | None = Field(default=None, description="Optional partial scoring weights by factor name; unknown factors are rejected")
+
+    @model_validator(mode="after")
+    def _validate_selection(self) -> "ClipRequest":
+        validate_clip_config(self.min_clip_seconds, self.max_clip_seconds,
+                             self.target_duration_seconds, self.max_clips)
+        if self.score_weights is not None:
+            validate_score_weights(self.score_weights)
+        return self
 
 
 class CaptionEdit(BaseModel):
@@ -152,7 +167,9 @@ def submit_clip(request: ClipRequest, x_api_key: str | None = Header(default=Non
     try:
         job_id = create_job(url, WORKDIR, request.clip_prompt, request.aspect_ratio, request.caption_style, request.caption_position, request.audio_cleanup, request.transition, request.transition_duration, request.max_source_duration_seconds, request.quota_managed,
                               [{"url": str(asset.url), "keywords": [keyword.strip() for keyword in asset.keywords]} for asset in request.broll_assets],
-                              request.client_job_id)
+                              request.client_job_id, request.target_duration_seconds,
+                              request.min_clip_seconds, request.max_clip_seconds,
+                              request.max_clips, request.score_weights)
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return {"job_id": job_id, "source_type": source_type, "status_url": f"/status/{job_id}", "download_url": f"/download/{job_id}"}

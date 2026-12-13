@@ -130,9 +130,15 @@ def _transcribe(source: Path) -> list[dict[str, Any]]:
             word_items = []
             for word in segment.get("words", []):
                 if word.get("start") is not None and word.get("end") is not None and word.get("word"):
-                    word_items.append({"start": float(word["start"]), "end": float(word["end"]),
-                                       "text": str(word["word"]).strip()})
-            normalized.append({"start": start, "end": end, "text": text, "words": word_items})
+                    word_item = {"start": float(word["start"]), "end": float(word["end"]),
+                                 "text": str(word["word"]).strip()}
+                    if word.get("speaker") is not None:
+                        word_item["speaker"] = str(word["speaker"])
+                    word_items.append(word_item)
+            normalized_segment = {"start": start, "end": end, "text": text, "words": word_items}
+            if segment.get("speaker") is not None:
+                normalized_segment["speaker"] = str(segment["speaker"])
+            normalized.append(normalized_segment)
     return normalized
 
 
@@ -423,104 +429,55 @@ def _broll_placements(captions: list[dict[str, Any]], duration: float,
 
 
 def _prompt_tokens(prompt: str | None) -> set[str]:
-    if not prompt:
-        return set()
-    stop = {"a", "an", "and", "are", "as", "at", "be", "best", "clip", "clips",
-            "find", "for", "from", "in", "into", "is", "it", "me", "of", "on",
-            "or", "please", "show", "that", "the", "this", "to", "video", "with"}
-    return {token.lower() for token in re.findall(r"[\w']+", prompt)
-            if len(token) > 2 and token.lower() not in stop}
+    """Legacy literal-token helper; Phase 1 discovery lives in highlights."""
+    from renderer.highlights import prompt_terms
+
+    return prompt_terms(prompt)
 
 
 def _candidate_score(text: str, start: float, end: float, scenes: list[float],
                      active_ranges: list[tuple[float, float]], prompt_terms: set[str]):
-    tokens = [token.lower() for token in re.findall(r"[\w']+", text)]
-    density = len(tokens) / max(end - start, 1.0)
-    speech = min(20.0, density / 3.0 * 20.0)
-    hook_patterns = (r"\?", r"\b(how|why|secret|mistake|never|stop|truth|surprising|shocking|imagine|watch|listen)\b",
-                     r"\b(you won'?t believe|this is what|the biggest|the most important)\b")
-    hook = min(20.0, sum(bool(re.search(x, text, re.I)) for x in hook_patterns) * 8.0)
-    weak_open = bool(re.match(r"^(and|but|so|because|then|they|he|she|it|this|that)\b", " ".join(tokens[:8])))
-    context = max(0.0, (15.0 if len(tokens) >= 12 else 9.0) - (5.0 if weak_open else 0.0))
-    ending = 8.0 + (3.0 if text.strip().endswith((".", "?", "!")) else 0.0)
-    if re.search(r"\b(therefore|that'?s why|in conclusion|the point is|so remember)\b", text, re.I):
-        ending += 4.0
-    if re.search(r"\b(and then|but anyway|to be continued)\s*$", text, re.I):
-        ending -= 4.0
-    ending = max(0.0, min(15.0, ending))
-    scene = 10.0 if any(abs(point - start) <= 2.0 for point in scenes) else 0.0
-    audio = 5.0 if not active_ranges else _active_ratio(start, end, active_ranges) * 10.0
-    matched = set(tokens).intersection(prompt_terms)
-    relevance = min(10.0, 10.0 * len(matched) / max(1, len(prompt_terms))) if prompt_terms else 5.0
-    factors = {"speech_density": round(speech, 2), "hook_strength": round(hook, 2),
-               "context_completeness": round(context, 2), "ending_strength": round(ending, 2),
-               "scene_alignment": round(scene, 2), "audio_activity": round(audio, 2),
-               "prompt_relevance": round(relevance, 2)}
-    score = round(sum(factors.values()), 1)
-    reasons = [name.replace("_", " ") for name, value in factors.items() if value >= 7.0]
-    match_ratio = len(matched) / max(1, len(prompt_terms)) if prompt_terms else 1.0
-    return score, factors, reasons, match_ratio
+    """Backward-compatible shim over the Phase 1 explainable scorer."""
+    from renderer import highlights
+
+    duration = max(float(end), 1.0)
+    units = highlights.normalize_segments(
+        [{"start": float(start), "end": float(end), "text": text}], duration)
+    if not units:
+        return 0.0, {}, [], 0.0
+    # A shim window spans the supplied text only; use its first unit for the
+    # opening/ending signals while scoring the full text as one candidate.
+    query = highlights.PromptQuery(
+        literal_terms={highlights._stem(term): term for term in (prompt_terms or set())})
+    config = highlights.resolve_selection_config(
+        duration, min_seconds=1.0, max_seconds=max(2.0, float(end - start)),
+        target_seconds=max(1.0, float(end - start)))
+    factors, prompt_info, _extras = highlights._score_window(
+        units, float(start), float(end), list(scenes or []), list(active_ranges or []), query, config)
+    points = highlights.normalized_weights(highlights.load_score_weights())
+    contributions = {name: round(points[name] * factors[name], 2) for name in highlights.FACTOR_NAMES}
+    score = round(min(100.0, sum(contributions.values())), 1)
+    reasons = [name.replace("_", " ") for name in highlights.FACTOR_NAMES if factors[name] >= 0.7]
+    return score, contributions, reasons, float(prompt_info["prompt_match"])
 
 
 def _rank_candidates(segments: list[dict[str, Any]], scenes: list[float],
                      duration: float, active_ranges: list[tuple[float, float]] | None = None,
-                     prompt: str | None = None) -> list[dict[str, Any]]:
-    min_len = float(os.getenv("CLIP_MIN_SECONDS", "20"))
-    max_len = float(os.getenv("CLIP_MAX_SECONDS", "60"))
-    max_clips = max(1, int(os.getenv("CLIP_MAX_COUNT", "8")))
-    if min_len <= 0 or max_len < min_len or duration <= 0:
-        return []
-    prompt_terms = _prompt_tokens(prompt)
-    words = []
-    for seg in segments:
-        tokens = re.findall(r"[\w']+", str(seg.get("text", "")))
-        if tokens and float(seg.get("end", 0)) > float(seg.get("start", 0)):
-            words.append({**seg, "tokens": tokens})
-    words.sort(key=lambda x: (float(x["start"]), float(x["end"])))
-    candidates = []
-    for left in range(len(words)):
-        start = max(0.0, float(words[left]["start"]) - 1.0)
-        text_parts = []
-        for right in range(left, len(words)):
-            segment = words[right]
-            if float(segment["end"]) - start > max_len:
-                break
-            text_parts.append(str(segment["text"]))
-            end = min(duration, float(segment["end"]) + 0.8, start + max_len)
-            if end - start < min_len:
-                continue
-            text = " ".join(text_parts).strip()
-            score, factors, reasons, match_ratio = _candidate_score(
-                text, start, end, scenes, active_ranges or [], prompt_terms)
-            if prompt_terms and match_ratio == 0:
-                continue
-            caption_items = []
-            for part in words[left:right + 1]:
-                part_words = part.get("words") or [
-                    {"start": part["start"], "end": part["end"], "text": part["text"]}]
-                for word in part_words:
-                    if word.get("start") is None or word.get("end") is None:
-                        continue
-                    ws, we = float(word["start"]), float(word["end"])
-                    if we > start and ws < end:
-                        caption_items.append({"start": round(max(0.0, ws-start), 3),
-                                              "end": round(max(0.0, min(end, we)-start), 3),
-                                              "text": str(word["text"])})
-            candidates.append({"start": round(start, 3), "end": round(end, 3),
-                "duration": round(end-start, 2), "score": score, "virality_score": score,
-                "score_factors": factors, "score_reasons": reasons,
-                "prompt_match": round(match_ratio, 3),
-                "active_ratio": round(_active_ratio(start, end, active_ranges or []), 3),
-                "transcript": text[:3000], "captions": caption_items})
-    candidates.sort(key=lambda x: (-x["score"], x["start"], x["end"]))
-    selected = []
-    for candidate in candidates:
-        if any(candidate["start"] < item["end"] and candidate["end"] > item["start"] for item in selected):
-            continue
-        selected.append(candidate)
-        if len(selected) >= max_clips:
-            break
-    return sorted(selected, key=lambda x: x["start"])
+                     prompt: str | None = None, *,
+                     score_weights: dict[str, float] | None = None,
+                     target_duration_seconds: float | None = None,
+                     min_clip_seconds: float | None = None,
+                     max_clip_seconds: float | None = None,
+                     max_clips: int | None = None) -> list[dict[str, Any]]:
+    """Rank highlight candidates via the Phase 1 engine (renderer.highlights)."""
+    from renderer.highlights import rank_candidates
+
+    return rank_candidates(
+        segments, scenes, duration, active_ranges, prompt,
+        weights=score_weights, min_seconds=min_clip_seconds,
+        max_seconds=max_clip_seconds, target_seconds=target_duration_seconds,
+        max_clips=max_clips)
+
 
 def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
                         progress: Callable[[int, str], None] = lambda *_: None,
@@ -528,7 +485,12 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
                         caption_style: str = "karaoke", caption_position: str = "bottom",
                         audio_cleanup: bool = True, transition: str = "none",
                         transition_duration: float = 0.5,
-                        broll_assets: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                        broll_assets: list[dict[str, Any]] | None = None,
+                        score_weights: dict[str, float] | None = None,
+                        target_duration_seconds: float | None = None,
+                        min_clip_seconds: float | None = None,
+                        max_clip_seconds: float | None = None,
+                        max_clips: int | None = None) -> list[dict[str, Any]]:
     _aspect_dimensions(aspect_ratio)
     transition_duration = _validate_transition_options(transition, transition_duration)
     duration = float(media.get("format", {}).get("duration", 0))
@@ -548,7 +510,10 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
     if not segments:
         raise PipelineError("WhisperX found no usable speech segments")
     progress(72, "Ranking explainable clip candidates")
-    candidates = _rank_candidates(segments, scenes, duration, active_ranges, clip_prompt)
+    candidates = _rank_candidates(
+        segments, scenes, duration, active_ranges, clip_prompt,
+        score_weights=score_weights, target_duration_seconds=target_duration_seconds,
+        min_clip_seconds=min_clip_seconds, max_clip_seconds=max_clip_seconds, max_clips=max_clips)
     if not candidates:
         raise PipelineError("No candidate segments fit the configured clip duration range")
     results = []

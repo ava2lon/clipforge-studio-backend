@@ -25,7 +25,8 @@ Docker-based video processing API for the ClipForge frontend. This repository is
 - Authenticated FastAPI endpoints matching the current frontend contract: `POST /clips`, `GET /status/{job_id}`, and `GET /download/{job_id}`.
 - HTTPS Supabase signed-URL ingestion plus direct public HTTPS MP4 ingestion. Direct downloads use DNS/IP validation, pinned TLS connections, redirect revalidation, content-type and MP4 signature checks, streaming byte limits and a 15-minute download deadline.
 - Social URL ingestion for YouTube, TikTok, Facebook and Instagram using yt-dlp without requiring users to connect an account, provide OAuth credentials or supply browser cookies. URL acceptance does not guarantee retrieval: platform-side sign-in, age, bot-verification, privacy, regional or rate-limit controls can block an otherwise public link. ClipForge reports those failures rather than bypassing access controls. Direct public HTTPS MP4 remains the most reliable URL-ingestion path.
-- WhisperX transcript-driven candidate selection, explainable heuristic scoring, prompt keyword matching, PySceneDetect scene-boundary features, overlap suppression, FFmpeg extraction and ZIP manifest packaging.\n- Optional user-supplied B-roll: up to three MP4/MOV/MKV/WebM assets, 50 MB each and 100 MB combined. The frontend uploads assets to the authenticated user’s project storage; the backend accepts only signed Supabase Storage URLs, stages and probes each video, and inserts a muted overlay when a supplied keyword matches a transcript caption. Unmatched assets are not inserted. Placement is deterministic lexical matching, not semantic AI or an editable timeline.
+- WhisperX transcript-driven candidate selection over sentence units (see `docs/phase1-audit.md`): boundary-snapped windows, explainable multi-factor heuristic scoring (hook, emotion cues, information value, narrative/standalone context, ending, speech density, scene/audio activity, duration fit, prompt relevance), intent-aware prompt discovery (funny/controversial/emotional/actionable-business plus literal topics), deterministic ranking with overlap and near-duplicate suppression, FFmpeg extraction and ZIP manifest packaging. Scores are heuristics only — not a virality or engagement prediction.
+- Optional user-supplied B-roll: up to three MP4/MOV/MKV/WebM assets, 50 MB each and 100 MB combined. The frontend uploads assets to the authenticated user’s project storage; the backend accepts only signed Supabase Storage URLs, stages and probes each video, and inserts a muted overlay when a supplied keyword matches a transcript caption. Unmatched assets are not inserted. Placement is deterministic lexical matching, not semantic AI or an editable timeline.
 - Configurable worker concurrency and queue admission limit.
 - Editor source retention: each generated clip keeps its clean pre-caption source and face-focus metadata inside the parent job workspace; these files are excluded from the user ZIP.
 - Versioned editor state and asynchronous Remotion exports: validated trim ranges, editable word-level captions, aspect ratio, caption style/position, fade settings and four accent-color brand templates (Classic, Creator, Clean, Neon).
@@ -34,7 +35,7 @@ Docker-based video processing API for the ClipForge frontend. This repository is
 - SQLite-backed job metadata and automatic restart recovery when a complete source file was staged before interruption.
 - Automatic workspace and database cleanup for completed/failed jobs after the retention window (default seven days); cleanup runs hourly. Creating or rendering an edit refreshes the parent job’s retention timestamp, and startup recovery only resumes edits that fit within the global worker admission limit.
 
-Candidate scores are deterministic heuristics based on speech density, a small set of hook-language patterns, nearby scene boundaries, and Auto-Editor active-audio overlap. They are not a trained virality predictor and must not be marketed as such.
+Candidate scores are deterministic heuristics based on speech density, an opening-hook assessment, emotional/informational lexical cues, narrative completeness and standalone context, ending quality, PySceneDetect scene boundaries, Auto-Editor active-audio overlap, duration suitability, and optional prompt relevance. Factor weights are configurable (`score_weights` per job or `CLIPFORGE_SCORE_WEIGHTS_JSON`) and every clip carries `score_factors` (points summing to `score`), `score_factor_details`, `score_explanation`, and prompt-match explanations when a prompt was used. They are not a trained virality predictor, must not be marketed as such, and prompt intents are transparent lexical matching, not semantic understanding.
 
 ## Important deployment limitations
 
@@ -56,7 +57,9 @@ Candidate scores are deterministic heuristics based on speech density, a small s
 - `CLIPFORGE_CLEANUP_INTERVAL_SECONDS` — cleanup polling interval; defaults to one hour, minimum five minutes.
 - `WHISPER_MODEL` — WhisperX model; defaults to `small`.
 - `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `WHISPER_BATCH_SIZE` — inference tuning.
-- `CLIP_MIN_SECONDS`, `CLIP_MAX_SECONDS`, `CLIP_MAX_COUNT` — clip selection limits.
+- `CLIP_MIN_SECONDS`, `CLIP_MAX_SECONDS`, `CLIP_MAX_COUNT` — default clip selection limits (overridable per job).
+- `CLIPFORGE_SCORE_WEIGHTS_JSON` — optional JSON object of scoring weights by factor name (unknown/invalid entries fall back to defaults; invalid explicit per-job weights are rejected).
+- Per-job `POST /clips` fields `target_duration_seconds`, `min_clip_seconds`, `max_clip_seconds`, `max_clips`, `score_weights` are all optional and backward-compatible.
 
 ## Run
 
