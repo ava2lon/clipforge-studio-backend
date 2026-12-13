@@ -293,7 +293,7 @@ const BrollOverlayLayer: React.FC<{ overlays: BrollOverlay[] }> = ({ overlays })
 };
 
 const ClipForgeComposition: React.FC<ClipForgeProps> = ({
-  captions, aspectRatio, focusKeyframes, sourceWidth, sourceHeight, captionStyle, captionPosition,
+  durationSeconds, captions, aspectRatio, focusKeyframes, sourceWidth, sourceHeight, captionStyle, captionPosition,
   captionFontScale, captionTextColor, captionBackgroundColor,
   transition, transitionDurationSeconds, brollOverlays, brandTemplate,
   brandPrimaryColor, brandAccentColor, brandFontFamily, brandLogoSrc,
