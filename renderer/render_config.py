@@ -123,8 +123,13 @@ def validate_caption_settings(caption_font_scale: Any = None,
     return scale, text_color, background_color
 
 
-def build_audio_filters(loudness_target: float = -16.0, noise_reduction: bool = True) -> str:
-    """Build the FFmpeg audio chain; defaults reproduce the pre-Phase-2 chain exactly."""
+def build_audio_filters(loudness_target: float = -16.0, noise_reduction: bool = True,
+                        clarity: bool = False) -> str:
+    """Build the FFmpeg audio chain; defaults reproduce the pre-Phase-2 chain exactly.
+
+    ``clarity`` adds a modest presence-band EQ for speech intelligibility;
+    with it off the returned chain is byte-identical to the legacy chain.
+    """
     parsed = _as_finite_number(loudness_target)
     if parsed is None:
         raise ValueError("audio_loudness_target must be a number")
@@ -134,8 +139,50 @@ def build_audio_filters(loudness_target: float = -16.0, noise_reduction: bool = 
     parts = ["aresample=48000", "highpass=f=80", "lowpass=f=12000"]
     if noise_reduction:
         parts.append("afftdn=nr=10:nf=-25:tn=1")
+    if clarity:
+        if not isinstance(clarity, bool):
+            raise ValueError("audio_clarity must be true or false")
+        parts.append("equalizer=f=3000:width_type=o:width=1.2:g=4")
+        parts.append("equalizer=f=5000:width_type=o:width=1.2:g=3")
     parts.append(f"loudnorm=I={parsed:g}:TP=-1.5:LRA=11")
     return ",".join(parts)
+
+
+def build_music_mix_filter(*, duration: float, music_volume: float = 0.25,
+                           ducking: bool = True, fade_in: float = 0.5,
+                           fade_out: float = 0.5) -> str:
+    """filter_complex mixing input 1 (music) under input 0 (speech/video).
+
+    With ducking, the speech signal sidechains the music (sidechaincompress)
+    so narration stays intelligible; without it a plain amix is used. Music
+    loops and is trimmed to ``duration`` with fade in/out. Output labels are
+    [vout] (video passed through) and [aout] (mixed audio).
+    """
+    dur = _as_finite_number(duration)
+    vol = _as_finite_number(music_volume)
+    fi = _as_finite_number(fade_in)
+    fo = _as_finite_number(fade_out)
+    if dur is None or dur <= 0:
+        raise ValueError("music mix duration must be positive")
+    if vol is None or not 0.0 <= vol <= 1.0:
+        raise ValueError("music_volume must be between 0 and 1")
+    if fi is None or not 0.0 <= fi <= 3.0:
+        raise ValueError("music_fade_in_seconds must be between 0 and 3")
+    if fo is None or not 0.0 <= fo <= 3.0:
+        raise ValueError("music_fade_out_seconds must be between 0 and 3")
+    if not isinstance(ducking, bool):
+        raise ValueError("music_ducking must be true or false")
+    fade_out_start = max(0.0, dur - fo)
+    music_chain = (
+        f"[1:a]aloop=loop=-1:size=2e9,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+        f"afade=t=in:st=0:d={fi:.3f},afade=t=out:st={fade_out_start:.3f}:d={fo:.3f},"
+        f"volume={vol:g}[music]")
+    if ducking:
+        return ("[0:v]null[vout];[0:a]asplit=2[voice][sc];" + music_chain + ";"
+                "[music][sc]sidechaincompress=threshold=0.03:ratio=8:attack=200:release=500[ducked];"
+                "[voice][ducked]amix=inputs=2:duration=first:normalize=0[aout]")
+    return ("[0:v]null[vout];" + music_chain + ";"
+            "[0:a][music]amix=inputs=2:duration=first:normalize=0[aout]")
 
 
 def validate_transition_options(transition: Any, duration: Any,

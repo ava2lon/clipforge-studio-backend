@@ -30,6 +30,8 @@ from renderer.metadata_gen import generate_local_metadata, validate_generated_me
 
 TASK_METADATA = "metadata"
 TASK_SUMMARY = "summarize"
+TASK_IMAGE = "image_generation"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 @dataclass
@@ -104,9 +106,106 @@ class Orchestrator:
             "tasks": {
                 TASK_METADATA: self._model_for_task(TASK_METADATA) if self.http_configured else "local-extractive",
                 TASK_SUMMARY: self._model_for_task(TASK_SUMMARY) if self.http_configured else "local-extractive",
+                TASK_IMAGE: self._image_model() if self.image_configured else "unavailable (no image provider configured)",
             },
+            "image_configured": self.image_configured,
             "cache_dir_configured": self.cache_dir is not None,
         }
+
+    # -- image provider (Phase 7, optional + cost-controlled) -------------
+    @property
+    def image_configured(self) -> bool:
+        return bool(os.getenv("CLIPFORGE_IMAGE_API_KEY", "").strip()
+                    or os.getenv("CLIPFORGE_AI_API_KEY", "").strip())
+
+    def _image_key(self) -> str:
+        return os.getenv("CLIPFORGE_IMAGE_API_KEY", "").strip() or os.getenv("CLIPFORGE_AI_API_KEY", "").strip()
+
+    def _image_base_url(self) -> str:
+        raw = (os.getenv("CLIPFORGE_IMAGE_BASE_URL") or os.getenv("CLIPFORGE_AI_BASE_URL")
+               or "https://api.openai.com/v1")
+        return raw.rstrip("/")
+
+    def _image_model(self) -> str:
+        return os.getenv("CLIPFORGE_IMAGE_MODEL", "gpt-image-1")
+
+    def _image_price(self) -> float | None:
+        raw = os.getenv("CLIPFORGE_IMAGE_PRICE_USD")
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except ValueError:
+            return None
+        return value if value >= 0 else None
+
+    def generate_image(self, prompt: str, *, size: str = "1024x1024") -> tuple[bytes, dict[str, Any]]:
+        """Generate one image via the configured provider; bounded retries.
+
+        Returns (image_bytes, metadata). Raises RuntimeError when no image
+        provider is configured or the provider fails after bounded retries.
+        Callers must validate/decode the bytes before persisting.
+        """
+        if not self.image_configured:
+            raise RuntimeError("AI image generation is not configured on this deployment")
+        if not prompt or not prompt.strip() or len(prompt) > 1000:
+            raise ValueError("Image prompt must be 1-1000 characters")
+        if size not in ("1024x1024", "1024x1792", "1792x1024"):
+            raise ValueError("Unsupported image size")
+        started = time.perf_counter()
+        body = {"model": self._image_model(), "prompt": prompt.strip(), "n": 1,
+                "size": size, "response_format": "b64_json"}
+        request = urllib.request.Request(
+            f"{self._image_base_url()}/images/generations",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self._image_key()}",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=self._timeout()) as response:
+                    raw = json.loads(response.read().decode("utf-8"))
+                item = (raw.get("data") or [{}])[0]
+                image_bytes: bytes | None = None
+                if item.get("b64_json"):
+                    import base64
+                    image_bytes = base64.b64decode(item["b64_json"])
+                elif item.get("url"):
+                    url = str(item["url"])
+                    if not url.startswith("https://"):
+                        raise RuntimeError("Image provider returned a non-HTTPS URL")
+                    fetch = urllib.request.Request(url, headers={"User-Agent": "ClipForge-Studio/0.2"})
+                    with urllib.request.urlopen(fetch, timeout=self._timeout()) as fetched:
+                        image_bytes = fetched.read(MAX_IMAGE_BYTES + 1)
+                if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+                    raise RuntimeError("Image provider returned empty or oversized image data")
+                price = self._image_price()
+                self.ledger.append(ModelCallRecord(
+                    task=TASK_IMAGE, provider="http", model=self._image_model(),
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                    cost_usd=price,
+                ))
+                return image_bytes, {
+                    "provider": "http", "model": self._image_model(), "size": size,
+                    "bytes": len(image_bytes), "cost_usd": price,
+                }
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    break
+            except (TimeoutError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+                last_error = exc
+                if attempt == 2:
+                    break
+            self.sleep(min(4.0, 0.5 * (2 ** attempt)))
+        self.ledger.append(ModelCallRecord(
+            task=TASK_IMAGE, provider="http", model=self._image_model(),
+            latency_ms=(time.perf_counter() - started) * 1000,
+            success=False, error=str(last_error)[:300] if last_error else "unknown error",
+        ))
+        raise RuntimeError(f"AI image generation failed: {last_error}")
 
     # -- caching -----------------------------------------------------------
     @staticmethod

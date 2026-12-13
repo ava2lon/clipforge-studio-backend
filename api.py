@@ -14,8 +14,10 @@ from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from renderer.capabilities import collect_capabilities
 from renderer.jobs import (
-    clip_edit_artifact, create_clip_edit, create_job, get_clip_edit, list_clip_edits,
+    clip_edit_artifact, create_clip_edit, create_job, generate_visual, generated_visual_file,
+    get_clip_edit, list_clip_edits, list_generated_visuals,
     get_job, job_artifact, regenerate_clip_metadata, render_clip_edit, retry_job, runtime_metrics,
+    suggest_production,
 )
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
 from renderer.highlights import validate_clip_config, validate_score_weights
@@ -24,6 +26,7 @@ from renderer.orchestration import Orchestrator
 from renderer.render_config import validate_broll_placements
 from renderer.export_presets import list_export_presets, validate_export_preset_for_edit
 from renderer.feedback import DEFAULT_MAX_ADJUSTMENT, DEFAULT_MIN_POSTS_PER_PLATFORM, FeedbackConfig, evaluate_feedback
+from renderer.production import list_editing_presets, validate_editing_preset
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
@@ -36,6 +39,9 @@ app = FastAPI(title="ClipForge Studio Backend", version=APP_VERSION)
 class BrollAssetRequest(BaseModel):
     url: HttpUrl
     keywords: list[str] = Field(default_factory=list, min_length=1, max_length=8)
+    topics: list[str] = Field(default_factory=list, max_length=8, description="Optional topics this asset illustrates")
+    source: str | None = Field(default=None, max_length=80, description="Asset source label, e.g. user-upload or external")
+    license: str | None = Field(default=None, max_length=120, description="Licence/note for external assets; required for external sources")
 
 
 class ClipRequest(BaseModel):
@@ -91,6 +97,18 @@ class BrollPlacementEdit(BaseModel):
         return self
 
 
+class GeneratedPlacementEdit(BaseModel):
+    visual_index: int = Field(..., ge=0, le=999, description="Index of an AI-generated visual staged for this job")
+    start: float = Field(..., ge=0, description="Placement start in trimmed-output seconds")
+    end: float = Field(..., gt=0, description="Placement end in trimmed-output seconds")
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> "GeneratedPlacementEdit":
+        if self.end <= self.start:
+            raise ValueError("Generated placement end must be after its start")
+        return self
+
+
 class ClipEditRequest(BaseModel):
     trim_start: float = Field(..., ge=0)
     trim_end: float = Field(..., gt=0)
@@ -122,6 +140,25 @@ class ClipEditRequest(BaseModel):
     export_preset: str | None = Field(
         default=None, max_length=40,
         description="Optional Phase 5 export preset ID (see /capabilities); its aspect ratio must match aspect_ratio")
+    # Phase 7 production settings; omitted values preserve legacy behaviour.
+    editing_preset: str | None = Field(default=None, max_length=40, description="Optional editing preset ID (see /capabilities editing_presets); fills default-valued settings only")
+    zoom_intensity: float = Field(default=0.0, ge=0.0, le=1.0, description="Emphasis-zoom strength 0-1")
+    callouts_enabled: bool = Field(default=False, description="Show a lower-third callout")
+    callout_text: str | None = Field(default=None, max_length=80, description="Callout text; null uses a generated/topic suggestion")
+    brand_intro_text: str | None = Field(default=None, max_length=60, description="Branded intro card text")
+    brand_outro_text: str | None = Field(default=None, max_length=60, description="Branded outro card text")
+    brand_intro_seconds: float | None = Field(default=None, ge=0.0, le=3.0, description="Intro card duration; null uses 1.2s when intro text is set")
+    brand_outro_seconds: float | None = Field(default=None, ge=0.0, le=3.0, description="Outro card duration; null uses 1.5s when outro text is set")
+    remove_pauses: bool = Field(default=False, description="Remove detected long pauses (max 30% of the clip) at render time")
+    audio_clarity: bool = Field(default=False, description="Add voice-presence EQ during audio cleanup")
+    music_url: HttpUrl | None = Field(default=None, description="Short-lived signed URL for optional background music; staged server-side, never persisted")
+    music_volume: float = Field(default=0.25, ge=0.0, le=1.0, description="Background music volume")
+    music_ducking: bool = Field(default=True, description="Duck music under speech via sidechain compression")
+    music_fade_in_seconds: float = Field(default=0.5, ge=0.0, le=3.0, description="Music fade-in seconds")
+    music_fade_out_seconds: float = Field(default=0.5, ge=0.0, le=3.0, description="Music fade-out seconds")
+    generated_placements: list[GeneratedPlacementEdit] | None = Field(
+        default=None, max_length=8,
+        description="AI-generated visual placements in trimmed-output coordinates")
 
     @model_validator(mode="after")
     def _validate_phase2_settings(self) -> "ClipEditRequest":
@@ -138,6 +175,19 @@ class ClipEditRequest(BaseModel):
             validate_broll_placements(
                 [placement.model_dump() for placement in self.broll_placements],
                 trim_duration, None)
+        validate_editing_preset(self.editing_preset)
+        intro_dur = self.brand_intro_seconds if self.brand_intro_seconds is not None else (1.2 if self.brand_intro_text else 0.0)
+        outro_dur = self.brand_outro_seconds if self.brand_outro_seconds is not None else (1.5 if self.brand_outro_text else 0.0)
+        if (intro_dur or outro_dur) and intro_dur + outro_dur >= max(0.25, trim_duration - 1.0):
+            raise ValueError("Intro/outro cards must leave at least 1 second of clip content")
+        if self.generated_placements:
+            ordered = sorted(self.generated_placements, key=lambda item: item.start)
+            for placement in ordered:
+                if placement.end > trim_duration:
+                    raise ValueError("Generated placement must fall inside the trimmed clip")
+            for prev, cur in zip(ordered, ordered[1:]):
+                if cur.start < prev.end:
+                    raise ValueError("Generated placements must not overlap")
         return self
 
 
@@ -152,6 +202,19 @@ class MetadataRegenerateRequest(BaseModel):
     tone: Literal["informative", "entertaining", "motivational", "neutral"] | None = Field(default=None, description="Optional metadata tone")
     title_override: str | None = Field(default=None, max_length=100, description="User-edited title; must trace to the clip transcript")
     description_override: str | None = Field(default=None, max_length=600, description="User-edited description")
+
+
+class ProductionSuggestRequest(BaseModel):
+    job_id: str = Field(..., pattern=r"^[a-f0-9]{32}$", description="Worker job ID (32 lowercase hex)")
+    filename: str = Field(..., pattern=r"^clip-[0-9]{2}\.mp4$", description="Clip filename from the job manifest")
+
+
+class GeneratedVisualRequest(BaseModel):
+    job_id: str = Field(..., pattern=r"^[a-f0-9]{32}$", description="Worker job ID (32 lowercase hex)")
+    filename: str = Field(..., pattern=r"^clip-[0-9]{2}\.mp4$", description="Clip filename from the job manifest")
+    prompt: str | None = Field(default=None, max_length=1000, description="Optional visual prompt; defaults to contextual caption text")
+    moment_seconds: float | None = Field(default=None, ge=0, description="Clip-relative moment to illustrate")
+    style: str | None = Field(default=None, max_length=120, description="Optional visual style note")
 
 
 class PerformanceRecordRequest(BaseModel):
@@ -219,6 +282,7 @@ def health() -> dict[str, str]:
 def capabilities() -> dict[str, Any]:
     body = collect_capabilities()
     body["export_presets"] = list_export_presets()
+    body["editing_presets"] = list_editing_presets()
     body["ai"] = Orchestrator().providers_status()
     body["audiences"] = list(AUDIENCES)
     return body
@@ -279,8 +343,18 @@ def submit_clip(request: ClipRequest, x_api_key: str | None = Header(default=Non
             audience_kwargs["audience"] = request.audience
         if request.tone is not None:
             audience_kwargs["tone"] = request.tone
+        broll_payload: list[dict[str, Any]] = []
+        for asset in request.broll_assets:
+            entry: dict[str, Any] = {"url": str(asset.url), "keywords": [keyword.strip() for keyword in asset.keywords]}
+            if asset.topics:
+                entry["topics"] = [topic.strip() for topic in asset.topics if topic.strip()]
+            if asset.source:
+                entry["source"] = asset.source.strip()
+            if asset.license:
+                entry["license"] = asset.license.strip()
+            broll_payload.append(entry)
         job_id = create_job(url, WORKDIR, request.clip_prompt, request.aspect_ratio, request.caption_style, request.caption_position, request.audio_cleanup, request.transition, request.transition_duration, request.max_source_duration_seconds, request.quota_managed,
-                              [{"url": str(asset.url), "keywords": [keyword.strip() for keyword in asset.keywords]} for asset in request.broll_assets],
+                              broll_payload,
                               request.client_job_id, request.target_duration_seconds,
                               request.min_clip_seconds, request.max_clip_seconds,
                               request.max_clips, request.score_weights,
@@ -308,6 +382,63 @@ def regenerate_metadata(request: MetadataRegenerateRequest,
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/production/suggest")
+def production_suggest(request: ProductionSuggestRequest,
+                       x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Contextual B-roll suggestions and pause cuts for one clip (no rendering)."""
+    _authorize(x_api_key)
+    try:
+        return suggest_production(request.job_id, request.filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/generated-visual", status_code=201)
+def create_generated_visual(request: GeneratedVisualRequest,
+                            x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Generate one AI supporting visual for a clip moment (env-gated provider)."""
+    _authorize(x_api_key)
+    try:
+        return generate_visual(
+            request.job_id, request.filename, prompt=request.prompt,
+            moment_seconds=request.moment_seconds, style=request.style)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/generated-visuals/{job_id}")
+def get_generated_visuals(job_id: str, x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    _validate_job_id(job_id)
+    try:
+        return {"job_id": job_id, "visuals": list_generated_visuals(job_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/generated-visual/{job_id}/{visual_index}")
+def download_generated_visual(job_id: str, visual_index: int,
+                              x_api_key: str | None = Header(default=None)):
+    _authorize(x_api_key)
+    _validate_job_id(job_id)
+    if visual_index < 0 or visual_index > 999:
+        raise HTTPException(status_code=400, detail="Invalid generated visual index")
+    try:
+        path = generated_visual_file(job_id, visual_index)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return FileResponse(path, media_type="image/png", filename=path.name,
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.post("/retry/{job_id}", status_code=202)
@@ -402,9 +533,16 @@ def save_clip_edit(job_id: str, filename: str, request: ClipEditRequest,
         settings["brand_logo_url"] = logo_url
     else:
         settings.pop("brand_logo_url", None)
+    if request.music_url is not None:
+        music_url = str(request.music_url)
+        if not is_allowed_supabase_storage_url(music_url):
+            raise HTTPException(status_code=400, detail="Background music must be a short-lived signed URL from private ClipForge storage.")
+        settings["music_url"] = music_url
+    else:
+        settings.pop("music_url", None)
     try:
         state = create_clip_edit(job_id, filename, WORKDIR, settings)
-        safe_settings = {key: value for key, value in state.get("settings", {}).items() if key != "brand_logo_url"}
+        safe_settings = {key: value for key, value in state.get("settings", {}).items() if key not in {"brand_logo_url", "music_url"}}
         return {key: value for key, value in state.items() if key != "settings"} | {"settings": safe_settings}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

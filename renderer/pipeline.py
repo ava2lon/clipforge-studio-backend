@@ -61,7 +61,7 @@ def extract_clip(source: str | Path, output: str | Path, start: float, end: floa
 
 
 def _clean_audio(source: Path, output: Path, loudness_target: float = -16.0,
-                 noise_reduction: bool = True) -> Path:
+                 noise_reduction: bool = True, clarity: bool = False) -> Path:
     """Denoise, remove low/high rumble and normalize speech loudness."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -75,7 +75,7 @@ def _clean_audio(source: Path, output: Path, loudness_target: float = -16.0,
     from renderer.render_config import build_audio_filters
 
     try:
-        filters = build_audio_filters(loudness_target, noise_reduction)
+        filters = build_audio_filters(loudness_target, noise_reduction, clarity)
     except ValueError as exc:
         raise PipelineError(str(exc)) from exc
     try:
@@ -98,6 +98,108 @@ def _clean_audio(source: Path, output: Path, loudness_target: float = -16.0,
         raise PipelineError("Audio cleanup could not start") from exc
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _mix_background_music(source: Path, output: Path, music_path: Path, *,
+                          duration: float, music_volume: float = 0.25,
+                          ducking: bool = True, fade_in: float = 0.5,
+                          fade_out: float = 0.5) -> Path:
+    """Mix looped background music under speech (optional sidechain ducking).
+
+    The original-audio file is preserved by the caller as fallback; any
+    failure here raises PipelineError and the caller renders without music.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise PipelineError("FFmpeg is required for music mixing")
+    source_path, output_path = Path(source).resolve(), Path(output).resolve()
+    if not source_path.is_file() or not Path(music_path).is_file():
+        raise PipelineError("Music mixing inputs do not exist")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(output_path.stem + ".part.mp4")
+    temporary.unlink(missing_ok=True)
+    from renderer.render_config import build_music_mix_filter
+    try:
+        filters = build_music_mix_filter(duration=duration, music_volume=music_volume,
+                                         ducking=ducking, fade_in=fade_in, fade_out=fade_out)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+             "-i", str(source_path), "-i", str(Path(music_path).resolve()),
+             "-filter_complex", filters, "-map", "[vout]", "-map", "[aout]",
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+             "-map_metadata", "0", "-movflags", "+faststart", str(temporary)],
+            capture_output=True, text=True, timeout=900, check=False,
+        )
+        if proc.returncode or not temporary.is_file() or temporary.stat().st_size == 0:
+            detail = (proc.stderr or "FFmpeg produced no music-mixed output")[-1200:]
+            raise PipelineError("Music mixing failed: " + detail)
+        os.replace(temporary, output_path)
+        return output_path
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError("Music mixing exceeded its 15-minute processing limit") from exc
+    except OSError as exc:
+        raise PipelineError("Music mixing could not start") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _trim_with_pause_cuts(source: Path, output: Path, trim_start: float, trim_end: float,
+                          cuts: list[dict[str, Any]]) -> Path:
+    """Trim [trim_start, trim_end] while removing pause cuts (FFmpeg concat)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise PipelineError("FFmpeg is required for pause-cut trimming")
+    from renderer.production import build_pause_cut_filter
+    filters = build_pause_cut_filter(trim_start, trim_end, cuts)
+    if filters is None:
+        raise PipelineError("Pause cuts do not remove any content")
+    source_path, output_path = Path(source).resolve(), Path(output).resolve()
+    if not source_path.is_file():
+        raise PipelineError("Pause-cut source does not exist")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(output_path.stem + ".part.mp4")
+    temporary.unlink(missing_ok=True)
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+             "-i", str(source_path), "-filter_complex", filters,
+             "-map", "[vout]", "-map", "[aout]",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(temporary)],
+            capture_output=True, text=True, timeout=900, check=False,
+        )
+        if proc.returncode or not temporary.is_file() or temporary.stat().st_size == 0:
+            detail = (proc.stderr or "FFmpeg produced no pause-cut output")[-1200:]
+            raise PipelineError("Pause-cut trim failed: " + detail)
+        os.replace(temporary, output_path)
+        return output_path
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError("Pause-cut trim exceeded its 15-minute processing limit") from exc
+    except OSError as exc:
+        raise PipelineError("Pause-cut trim could not start") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _speaker_ranges(segments: list[dict[str, Any]], start: float, end: float) -> list[tuple[float, float]]:
+    """Clip-relative ranges where a diarized speaker is present.
+
+    Voice identity is never mapped to a screen position; these ranges only
+    tell the tracker *that* speech is active (the existing speech-range
+    contract), using diarization when available instead of caption timing.
+    """
+    ranges: list[tuple[float, float]] = []
+    for seg in segments or []:
+        if not seg.get("speaker"):
+            continue
+        lo = max(float(start), float(seg.get("start", 0))) - float(start)
+        hi = min(float(end), float(seg.get("end", 0))) - float(start)
+        if hi > lo:
+            ranges.append((round(lo, 3), round(hi, 3)))
+    return ranges
 
 
 def _transcribe(source: Path) -> list[dict[str, Any]]:
@@ -345,6 +447,17 @@ def _face_focus_keyframes(source: Path, duration: float, sample_limit: int = 600
             detector = cv2.CascadeClassifier(cascade_path)
             if detector.empty():
                 return []
+            # Phase 7: profile cascade as a secondary detector so subjects
+            # turned away from camera still track; frontal detections win
+            # when both fire at nearly the same centre.
+            profile_detector = None
+            try:
+                profile_path = str(Path(cv2.data.haarcascades) / "haarcascade_profileface.xml")
+                candidate = cv2.CascadeClassifier(profile_path)
+                if not candidate.empty():
+                    profile_detector = candidate
+            except Exception:
+                profile_detector = None
             interval = max(1.0, duration / max(1, sample_limit - 1))
             samples: list[tuple[float, list[tuple[float, float, float]]]] = []
             sample_time = 0.0
@@ -368,6 +481,17 @@ def _face_focus_keyframes(source: Path, duration: float, sample_limit: int = 600
                             min(1.0, max(0.0, (float(y) + float(face_height) / 2) / frame_height)),
                             (float(face_width) * float(face_height)) / max(1.0, frame_width * frame_height),
                         ))
+                    if profile_detector is not None:
+                        for x, y, face_width, face_height in profile_detector.detectMultiScale(
+                                gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24)):
+                            cx = min(1.0, max(0.0, (float(x) + float(face_width) / 2) / frame_width))
+                            cy = min(1.0, max(0.0, (float(y) + float(face_height) / 2) / frame_height))
+                            if any(abs(cx - dx) < 0.08 and abs(cy - dy) < 0.08 for dx, dy, _a in detections):
+                                continue
+                            detections.append((
+                                cx, cy,
+                                (float(face_width) * float(face_height)) / max(1.0, frame_width * frame_height),
+                            ))
                 samples.append((sample_time, detections))
                 sample_time += interval
             return _smooth_focus_keyframes(track_subject_keyframes(samples, speech_ranges))
@@ -447,7 +571,11 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                           caption_font_scale: float = 1.0,
                           caption_text_color: str | None = None,
                           caption_background_color: str | None = None,
-                          expect_audio: bool | None = None) -> Path:
+                          expect_audio: bool | None = None,
+                          zoom_segments: list[dict[str, Any]] | None = None,
+                          callouts: list[dict[str, Any]] | None = None,
+                          intro_card: dict[str, Any] | None = None,
+                          outro_card: dict[str, Any] | None = None) -> Path:
     # Remotion's public/clip.mp4, props file and output path are shared by all workers.
     with _REMOTION_LOCK:
         project = Path(__file__).resolve().parents[1] / "remotion"
@@ -482,7 +610,8 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                 if not asset_path.is_file():
                     continue
                 broll_dir.mkdir(parents=True, exist_ok=True)
-                public_asset = broll_dir / f"asset-{overlay_index}.mp4"
+                suffix = asset_path.suffix.lower() if asset_path.suffix.lower() in {".mp4", ".mov", ".png", ".jpg", ".jpeg", ".webp"} else ".mp4"
+                public_asset = broll_dir / f"asset-{overlay_index}{suffix}"
                 shutil.copy2(asset_path, public_asset)
                 copied_broll.append(public_asset)
                 broll_props.append({
@@ -491,6 +620,7 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                     "durationSeconds": overlay["duration"],
                     "sourceStartSeconds": float(overlay.get("source_start", overlay.get("sourceStartSeconds", 0.0)) or 0.0),
                     "volume": float(overlay.get("volume", 0.0) or 0.0),
+                    "mediaType": overlay.get("media_type") or ("image" if suffix != ".mp4" and suffix != ".mov" else "video"),
                 })
             props_path.write_text(json.dumps({
                 "durationSeconds": duration,
@@ -513,6 +643,10 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                 "captionFontScale": float(caption_font_scale or 1.0),
                 "captionTextColor": caption_text_color,
                 "captionBackgroundColor": caption_background_color,
+                "zoomSegments": zoom_segments or [],
+                "callouts": callouts or [],
+                "introCard": intro_card,
+                "outroCard": outro_card,
             }),
                                   encoding="utf-8")
             rendered.unlink(missing_ok=True)
@@ -554,45 +688,47 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
 
 
 def _broll_placements(captions: list[dict[str, Any]], duration: float,
-                      assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Place user-supplied B-roll only when its explicit keywords match caption text."""
+                      assets: list[dict[str, Any]], *,
+                      topics: list[str] | None = None,
+                      scenes: list[float] | None = None) -> list[dict[str, Any]]:
+    """Place user-supplied B-roll via contextual suggestions (Phase 7).
+
+    Matching uses caption stems plus clip topics, snaps starts to nearby
+    scene boundaries, and honours the licensing gate for external assets.
+    Output keeps the legacy keys (asset_index/path/start/duration/keywords)
+    and adds explanation/source/license metadata for the manifest.
+    """
+    from renderer.production import suggest_broll_with_reasons
+
+    enriched = []
+    for index, asset in enumerate(assets):
+        enriched.append({
+            "asset_index": index,
+            "keywords": asset.get("keywords", []),
+            "topics": asset.get("topics", []),
+            "duration": asset.get("duration", 4.0),
+            "source": asset.get("source"),
+            "license": asset.get("license"),
+        })
+    result = suggest_broll_with_reasons(
+        captions, enriched, topics=topics, scenes=scenes, duration=duration)
     placements: list[dict[str, Any]] = []
-    occupied: list[tuple[float, float]] = []
-    normalized_captions = [
-        (item, re.findall(r"[a-z0-9]+", str(item.get("text", "")).lower()))
-        for item in captions
-    ]
-    for asset_index, asset in enumerate(assets):
-        keywords = {
-            token
-            for phrase in asset.get("keywords", [])
-            for token in re.findall(r"[a-z0-9]+", str(phrase).lower())
-            if len(token) >= 2
-        }
-        if not keywords:
-            continue
-        match = None
-        for caption, tokens in normalized_captions:
-            if not keywords.intersection(tokens):
-                continue
-            start = max(0.0, float(caption.get("start", 0.0)) - 0.35)
-            overlay_duration = min(4.0, float(asset.get("duration", 4.0)), max(0.0, duration - start))
-            end = start + overlay_duration
-            if overlay_duration < 0.75:
-                continue
-            if any(start < used_end and end > used_start for used_start, used_end in occupied):
-                continue
-            match = (start, overlay_duration)
-            occupied.append((start, end))
-            break
-        if match:
-            placements.append({
-                "asset_index": asset_index,
-                "path": str(asset["path"]),
-                "start": round(match[0], 3),
-                "duration": round(match[1], 3),
-                "keywords": list(asset.get("keywords", [])),
-            })
+    for suggestion in result["suggestions"]:
+        asset = assets[suggestion["asset_index"]]
+        placements.append({
+            "asset_index": suggestion["asset_index"],
+            "path": str(asset["path"]),
+            "start": suggestion["start"],
+            "duration": suggestion["duration"],
+            "end": suggestion["end"],
+            "keywords": list(asset.get("keywords", [])),
+            "matched_terms": suggestion["matched_terms"],
+            "matched_caption": suggestion["matched_caption"],
+            "explanation": suggestion["explanation"],
+            "scene_aligned": suggestion["scene_aligned"],
+            "source": suggestion["source"],
+            "license": suggestion["license"],
+        })
     return placements
 
 
@@ -735,6 +871,11 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
             for item in candidate.get("captions", [])
             if float(item.get("end", 0.0)) > float(item.get("start", 0.0))
         ]
+        # Diarized speaker ranges (when present) describe *that* speech is
+        # active per speaker segment; they never locate a voice on screen.
+        diarized_ranges = _speaker_ranges(segments, float(candidate["start"]), float(candidate["end"]))
+        if diarized_ranges:
+            speech_ranges = diarized_ranges
         focus_keyframes = _face_focus_keyframes(
             raw_path, candidate["duration"], speech_ranges=speech_ranges)
         cleaned_path = output_dir / f"cleaned-{name}"
@@ -749,7 +890,12 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
                     # Preserve the original clip if optional cleanup is unavailable or fails.
                     cleaned_path.unlink(missing_ok=True)
                     audio_cleanup_status = "fallback_original"
-            broll_placements = _broll_placements(candidate.get("captions", []), candidate["duration"], broll_assets)
+            clip_topics = ((candidate.get("intelligence") or {}).get("topics") or [])
+            clip_scenes = [point - float(candidate["start"]) for point in scenes
+                           if float(candidate["start"]) <= point <= float(candidate["end"])]
+            broll_placements = _broll_placements(
+                candidate.get("captions", []), candidate["duration"], broll_assets,
+                topics=clip_topics, scenes=clip_scenes)
             editor_source_dir = output_dir / "editor-source"
             editor_source_dir.mkdir(parents=True, exist_ok=True)
             editor_source_path = editor_source_dir / name

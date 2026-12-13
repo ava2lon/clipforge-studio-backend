@@ -22,7 +22,11 @@ type BrollOverlay = {
   durationSeconds: number;
   sourceStartSeconds?: number;
   volume?: number;
+  mediaType?: "video" | "image";
 };
+type ZoomSegment = { start: number; end: number; scale: number; reason?: string };
+type Callout = { start: number; end: number; text: string };
+type BrandCard = { text: string; durationSeconds: number } | null;
 type ClipForgeProps = {
   durationSeconds: number;
   captions: Caption[];
@@ -44,6 +48,10 @@ type ClipForgeProps = {
   captionFontScale?: number;
   captionTextColor?: string | null;
   captionBackgroundColor?: string | null;
+  zoomSegments?: ZoomSegment[];
+  callouts?: Callout[];
+  introCard?: BrandCard;
+  outroCard?: BrandCard;
 };
 
 const clamp = (value: number, min: number, max: number) =>
@@ -96,6 +104,76 @@ const cropPosition = (
     );
   }
   return `${x}% ${y}%`;
+};
+
+const zoomScaleAt = (segments: ZoomSegment[] | undefined, seconds: number): number => {
+  if (!segments?.length) return 1;
+  const ramp = 0.3;
+  for (const segment of segments) {
+    if (seconds >= segment.start - ramp && seconds <= segment.end + ramp) {
+      const inScale = Math.min(1, Math.max(0, (seconds - (segment.start - ramp)) / ramp));
+      const outScale = Math.min(1, Math.max(0, (segment.end + ramp - seconds) / ramp));
+      const factor = Math.min(inScale, outScale, 1);
+      return 1 + (segment.scale - 1) * factor;
+    }
+  }
+  return 1;
+};
+
+const CalloutLayer: React.FC<{
+  callouts: Callout[];
+  brandAccentColor: string;
+  brandPrimaryColor: string;
+  brandFontFamily: string;
+}> = ({ callouts, brandAccentColor, brandPrimaryColor, brandFontFamily }) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const seconds = frame / fps;
+  const active = (callouts || []).filter((c) => seconds >= c.start && seconds < c.end);
+  if (!active.length) return null;
+  return (
+    <>
+      {active.map((callout, index) => (
+        <div key={index} style={{
+          position: "absolute", left: "5%", bottom: "20%", maxWidth: "72%",
+          backgroundColor: brandPrimaryColor, opacity: 0.82,
+          borderLeft: `6px solid ${brandAccentColor}`, borderRadius: 10,
+          padding: "14px 18px", fontFamily: brandFontFamily + ", sans-serif",
+        }}>
+          <span style={{ color: "#FFFFFF", fontSize: 34, fontWeight: 700, lineHeight: 1.25 }}>{callout.text}</span>
+        </div>
+      ))}
+    </>
+  );
+};
+
+const BrandCardLayer: React.FC<{
+  card: BrandCard;
+  atEnd: boolean;
+  durationSeconds: number;
+  brandPrimaryColor: string;
+  brandAccentColor: string;
+  brandFontFamily: string;
+  brandLogoSrc: string | null;
+}> = ({ card, atEnd, durationSeconds, brandPrimaryColor, brandAccentColor, brandFontFamily, brandLogoSrc }) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const seconds = frame / fps;
+  if (!card || card.durationSeconds <= 0) return null;
+  const start = atEnd ? durationSeconds - card.durationSeconds : 0;
+  if (seconds < start || seconds >= start + card.durationSeconds) return null;
+  const local = seconds - start;
+  const fade = clamp(Math.min(local, card.durationSeconds - local) / 0.3, 0, 1);
+  return (
+    <div style={{
+      position: "absolute", inset: 0, backgroundColor: brandPrimaryColor, opacity: fade,
+      display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+      padding: "8%", textAlign: "center", fontFamily: brandFontFamily + ", sans-serif",
+    }}>
+      {brandLogoSrc ? <Img src={staticFile(brandLogoSrc)} style={{ width: "34%", maxHeight: "30%", objectFit: "contain", marginBottom: 28 }} /> : null}
+      <div style={{ color: brandAccentColor, fontSize: 56, fontWeight: 800, lineHeight: 1.2 }}>{card.text}</div>
+    </div>
+  );
 };
 
 const CaptionOverlay: React.FC<{
@@ -197,12 +275,16 @@ const BrollOverlayLayer: React.FC<{ overlays: BrollOverlay[] }> = ({ overlays })
         );
         return (
           <Sequence key={overlay.src + "-" + index} from={from} durationInFrames={durationInFramesForOverlay}>
-            <OffthreadVideo
-              src={staticFile(overlay.src)}
-              startFrom={Math.max(0, Math.round((overlay.sourceStartSeconds ?? 0) * fps))}
-              volume={overlay.volume ?? 0}
-              style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "50% 50%" }}
-            />
+            {overlay.mediaType === "image" ? (
+              <Img src={staticFile(overlay.src)} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+            ) : (
+              <OffthreadVideo
+                src={staticFile(overlay.src)}
+                startFrom={Math.max(0, Math.round((overlay.sourceStartSeconds ?? 0) * fps))}
+                volume={overlay.volume ?? 0}
+                style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "50% 50%" }}
+              />
+            )}
           </Sequence>
         );
       })}
@@ -215,10 +297,12 @@ const ClipForgeComposition: React.FC<ClipForgeProps> = ({
   captionFontScale, captionTextColor, captionBackgroundColor,
   transition, transitionDurationSeconds, brollOverlays, brandTemplate,
   brandPrimaryColor, brandAccentColor, brandFontFamily, brandLogoSrc,
+  zoomSegments, callouts, introCard, outroCard,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
   const focus = focusAt(focusKeyframes, frame / fps);
+  const zoomScale = zoomScaleAt(zoomSegments, frame / fps);
   const objectPosition = cropPosition(focus, sourceWidth, sourceHeight, width, height);
   const fadeFrames = transition === "fade"
     ? Math.min(Math.max(1, Math.round(transitionDurationSeconds * fps)), Math.floor(Math.max(0, durationInFrames - 1) / 2))
@@ -237,11 +321,13 @@ const ClipForgeComposition: React.FC<ClipForgeProps> = ({
 
   return (
     <AbsoluteFill style={{ backgroundColor: brandPrimaryColor, opacity: fadeOpacity(frame) }}>
-      <OffthreadVideo
-        src={staticFile("clip.mp4")}
-        volume={fadeOpacity}
-        style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition }}
-      />
+      <div style={{ width: "100%", height: "100%", transform: `scale(${zoomScale})` }}>
+        <OffthreadVideo
+          src={staticFile("clip.mp4")}
+          volume={fadeOpacity}
+          style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition }}
+        />
+      </div>
       {brandLogoSrc ? (
         <Img
           src={staticFile(brandLogoSrc)}
@@ -258,6 +344,9 @@ const ClipForgeComposition: React.FC<ClipForgeProps> = ({
         />
       ) : null}
       <BrollOverlayLayer overlays={brollOverlays || []} />
+      <CalloutLayer callouts={callouts || []} brandAccentColor={brandAccentColor} brandPrimaryColor={brandPrimaryColor} brandFontFamily={brandFontFamily} />
+      <BrandCardLayer card={introCard || null} atEnd={false} durationSeconds={durationSeconds} brandPrimaryColor={brandPrimaryColor} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} brandLogoSrc={brandLogoSrc} />
+      <BrandCardLayer card={outroCard || null} atEnd={true} durationSeconds={durationSeconds} brandPrimaryColor={brandPrimaryColor} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} brandLogoSrc={brandLogoSrc} />
       <CaptionOverlay captions={captions} style={captionStyle} position={captionPosition} aspectRatio={aspectRatio} fontScale={captionFontScale} textColor={captionTextColor} backgroundColor={captionBackgroundColor} brandTemplate={brandTemplate} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} />
     </AbsoluteFill>
   );
@@ -271,7 +360,7 @@ export const RemotionRoot: React.FC = () => (
     fps={30}
     width={1080}
     height={1920}
-    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial", brandLogoSrc: null, outputFps: 30, captionFontScale: 1, captionTextColor: null, captionBackgroundColor: null }}
+    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial", brandLogoSrc: null, outputFps: 30, captionFontScale: 1, captionTextColor: null, captionBackgroundColor: null, zoomSegments: [], callouts: [], introCard: null, outroCard: null }}
     calculateMetadata={({ props }) => {
       const dimensions = props.aspectRatio === "16:9" ? { width: 1920, height: 1080 }
         : props.aspectRatio === "1:1" ? { width: 1080, height: 1080 }
