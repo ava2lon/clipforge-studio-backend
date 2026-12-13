@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from io import BytesIO
+from fractions import Fraction
 import logging
 import math
 import os
@@ -19,8 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from renderer.job_store import JobStore
-from renderer.pipeline import PipelineError, _clean_audio, _render_with_remotion, analyze_and_extract, probe_media
+from renderer.failure_policy import classify_failure, is_retryable
+from renderer.export_presets import validate_export_preset_for_edit, validate_render_against_preset
+from renderer.pipeline import PipelineError, _clean_audio, _face_focus_keyframes, _render_with_remotion, analyze_and_extract, probe_media
 from renderer.highlights import SCORE_DISCLAIMER, load_score_weights, normalized_weights, resolve_selection_config, validate_clip_config, validate_score_weights
+from renderer.render_config import ASPECT_DIMENSIONS, build_audio_filters, snap_fps, validate_broll_placements, validate_caption_settings, validate_transition_options
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer.ingestion import download_direct_mp4, download_social_video, ensure_supported_ingestion_source
 
@@ -29,6 +33,10 @@ _MAX_ACTIVE_JOBS = _MAX_WORKERS * 3
 _MAX_DOWNLOAD_BYTES = int(os.getenv("CLIPFORGE_MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
 _RETENTION_SECONDS = max(3600, int(os.getenv("CLIPFORGE_JOB_RETENTION_SECONDS", str(7 * 24 * 60 * 60))))
 _CLEANUP_INTERVAL_SECONDS = max(300, int(os.getenv("CLIPFORGE_CLEANUP_INTERVAL_SECONDS", "3600")))
+_MAX_SOURCE_DURATION_SECONDS = max(0.0, float(os.getenv("CLIPFORGE_MAX_SOURCE_DURATION_SECONDS", "0")))
+_STALLED_JOB_SECONDS = max(300, int(os.getenv("CLIPFORGE_STALLED_JOB_SECONDS", "7200")))
+_MAX_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 _WORKDIR = Path(os.getenv("CLIPFORGE_WORKDIR", "/tmp/clipforge")).resolve()
 _WORKDIR.mkdir(parents=True, exist_ok=True)
 _DB_PATH = Path(os.getenv("CLIPFORGE_DB_PATH", str(_WORKDIR / "clipforge.sqlite3")))
@@ -63,6 +71,13 @@ def runtime_metrics() -> dict[str, Any]:
             "max_active_jobs": _MAX_ACTIVE_JOBS,
             "worker_count": _MAX_WORKERS,
         },
+        "operations": _STORE.operational_stats(),
+        "processing_limits": {
+            "max_source_bytes": _MAX_DOWNLOAD_BYTES,
+            "max_source_duration_seconds": _MAX_SOURCE_DURATION_SECONDS or None,
+            "max_attempts": _MAX_ATTEMPTS,
+            "stalled_job_seconds": _STALLED_JOB_SECONDS,
+        },
         "storage": {
             "total_bytes": disk.total,
             "used_bytes": disk.used,
@@ -88,6 +103,8 @@ def retry_job(job_id: str) -> dict[str, Any]:
     job = _STORE.get(job_id)
     if not job:
         raise KeyError(f"Unknown job: {job_id}")
+    if is_retryable(job.get("failure_category")) is False:
+        raise ValueError("This job failed permanently and cannot be retried; resubmit a corrected source")
     job_dir = (_WORKDIR / job_id).resolve()
     job_dir.relative_to(_WORKDIR)
     source = job_dir / "source.media"
@@ -111,7 +128,7 @@ def retry_job(job_id: str) -> dict[str, Any]:
             raise ValueError("Saved job options are unavailable; resubmit the job") from exc
     with _EDIT_LOCK:
         active_edits = _count_active_edit_renders(_WORKDIR)
-        attempt = _STORE.retry_failed(job_id, max(0, _MAX_ACTIVE_JOBS - active_edits), max_attempts=3)
+        attempt = _STORE.retry_failed(job_id, max(0, _MAX_ACTIVE_JOBS - active_edits), max_attempts=_MAX_ATTEMPTS)
     try:
         _EXECUTOR.submit(_run_job, job_id, None, job_dir, True)
     except Exception as exc:
@@ -353,6 +370,8 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                 raise PipelineError("Reserved source-duration ceiling is invalid")
             if source_duration_seconds > max_source_duration_seconds:
                 raise PipelineError("Source duration exceeds the remaining plan allocation; upgrade your plan or use a shorter source")
+        if _MAX_SOURCE_DURATION_SECONDS > 0 and source_duration_seconds > _MAX_SOURCE_DURATION_SECONDS:
+            raise PipelineError("Source duration exceeds the configured maximum source duration")
         _set(job_id, metrics={"progress": 12, "stage": "Validating media", "source_duration_seconds": source_duration_seconds})
         clips_dir = job_dir / "clips"
         import shutil
@@ -393,9 +412,15 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             for item in results:
                 bundle.write(item["path"], arcname=Path(item["path"]).name)
             bundle.writestr("clipforge_manifest.json", manifest_json)
+        if not archive.is_file() or archive.stat().st_size == 0:
+            raise PipelineError("Generated clip archive is empty or missing")
         _STORE.update(job_id, artifact_path=archive, state="COMPLETED",
                       metrics={"progress": 100, "stage": "Clips ready", "source_duration_seconds": source_duration_seconds})
+        logger.info("job_completed job_id=%s clips=%s source_duration_seconds=%s",
+                    job_id, len(results), source_duration_seconds)
     except Exception as exc:
+        logger.error("job_failed job_id=%s category=%s error=%s",
+                     job_id, classify_failure(str(exc)), str(exc)[:200])
         _set(job_id, state="FAILED", failure_reason=str(exc)[:1000],
              metrics={"progress": 100, "stage": "Processing failed", **({"source_duration_seconds": source_duration_seconds} if source_duration_seconds is not None else {})})
 
@@ -467,6 +492,16 @@ def _stage_brand_logo(signed_url: str, output: Path) -> None:
         raise ValueError("Brand logo image could not be decoded safely") from exc
 
 
+def _broll_asset_duration(path: Path) -> float | None:
+    """Probed B-roll asset duration, or None when probing is unavailable."""
+    try:
+        media = probe_media(path)
+    except Exception:
+        return None
+    duration = float(media.get("format", {}).get("duration", 0) or 0)
+    return duration if duration > 0 else None
+
+
 def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[str, Any]) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{32}", job_id) or not re.fullmatch(r"clip-[0-9]{2}\.mp4", filename):
         raise ValueError("Invalid clip reference")
@@ -518,6 +553,64 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
             raise ValueError(f"{key} must be a six-digit HEX color")
     if settings["brand_font_family"] not in {"Arial", "Inter", "Georgia", "Verdana", "Impact"}:
         raise ValueError("Unsupported brand font family")
+    validate_export_preset_for_edit(settings.get("export_preset"), settings.get("aspect_ratio", "9:16"))
+    settings["export_preset"] = settings.get("export_preset") or None
+    # Phase 2 render settings: additive and validated; omitted values keep
+    # the pre-Phase-2 behaviour (auto reframing with manifest fallback,
+    # template captions, legacy audio handling, manifest B-roll).
+    reframing_mode = settings.get("reframing_mode") or "auto"
+    if reframing_mode not in {"auto", "center", "manual"}:
+        raise ValueError("reframing_mode must be auto, center, or manual")
+    settings["reframing_mode"] = reframing_mode
+    for key in ("reframing_focus_x", "reframing_focus_y"):
+        value = settings.get(key)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+                raise ValueError(f"{key} must be between 0 and 1")
+            settings[key] = float(value)
+    if reframing_mode == "manual" and (
+            settings.get("reframing_focus_x") is None or settings.get("reframing_focus_y") is None):
+        raise ValueError("Manual reframing requires reframing_focus_x and reframing_focus_y")
+    font_scale, caption_text_color, caption_background_color = validate_caption_settings(
+        settings.get("caption_font_scale"), settings.get("caption_text_color"),
+        settings.get("caption_background_color"))
+    settings["caption_font_scale"] = font_scale
+    if caption_text_color is not None:
+        settings["caption_text_color"] = caption_text_color
+    if caption_background_color is not None:
+        settings["caption_background_color"] = caption_background_color
+    audio_cleanup_setting = settings.get("audio_cleanup")
+    if audio_cleanup_setting is not None and not isinstance(audio_cleanup_setting, bool):
+        raise ValueError("audio_cleanup must be true, false, or null")
+    loudness_target = settings.get("audio_loudness_target")
+    if loudness_target is None:
+        loudness_target = -16.0
+    build_audio_filters(loudness_target, True)  # validates the loudness range
+    settings["audio_loudness_target"] = float(loudness_target)
+    noise_reduction = settings.get("audio_noise_reduction")
+    if noise_reduction is None:
+        noise_reduction = True
+    if not isinstance(noise_reduction, bool):
+        raise ValueError("audio_noise_reduction must be true or false")
+    settings["audio_noise_reduction"] = noise_reduction
+    settings["transition_duration"] = validate_transition_options(
+        settings.get("transition", "none"), settings.get("transition_duration", 0.5),
+        trim_end - trim_start)
+    if settings.get("broll_placements") is not None:
+        asset_durations: dict[int, float | None] = {}
+        for item in settings["broll_placements"]:
+            if not isinstance(item, dict):
+                raise ValueError("Each B-roll placement must be an object")
+            asset_index = item.get("asset_index")
+            if isinstance(asset_index, bool) or not isinstance(asset_index, int) or asset_index < 0:
+                raise ValueError("B-roll asset_index must be a non-negative integer")
+            asset_path = (job_dir / "broll" / f"asset-{asset_index + 1:02d}.mp4").resolve()
+            asset_path.relative_to(job_dir.resolve())
+            if not asset_path.is_file():
+                raise ValueError(f"B-roll asset {asset_index + 1} is not available for this job")
+            asset_durations[asset_index] = _broll_asset_duration(asset_path)
+        settings["broll_placements"] = validate_broll_placements(
+            settings["broll_placements"], trim_end - trim_start, asset_durations)
     edits_root = job_dir / "edits"
     if edits_root.exists() and sum(1 for item in edits_root.iterdir() if item.is_dir()) >= 20:
         raise ValueError("This job has reached its 20 saved edit versions limit")
@@ -628,6 +721,25 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
         source.relative_to(job_dir.resolve())
         if not source.is_file():
             raise PipelineError("Editable source media has expired; reprocess the original job")
+        # Phase 2: probe the editable source for dimensions/fps; fall back to
+        # the manifest values when probing is unavailable.
+        source_width = int(clip.get("source_width", 0))
+        source_height = int(clip.get("source_height", 0))
+        source_fps = 30.0
+        try:
+            probed = probe_media(source)
+            video_stream = next(
+                (stream for stream in probed.get("streams", []) if stream.get("codec_type") == "video"),
+                None)
+            if video_stream is not None:
+                source_width = int(video_stream.get("width") or source_width)
+                source_height = int(video_stream.get("height") or source_height)
+                fps_raw = video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate")
+                if fps_raw:
+                    source_fps = float(Fraction(fps_raw))
+        except Exception:
+            pass
+        output_fps = snap_fps(source_fps)
         edit_dir = state_path.parent
         trimmed = edit_dir / "trimmed-source.mp4"
         output = edit_dir / "rendered.mp4"
@@ -653,50 +765,133 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                 "end": round(min(trim_end, end) - trim_start, 3),
                 "text": str(item["text"]).strip(),
             })
-        focus = []
+        manifest_focus = []
         for item in clip.get("focus_keyframes", []):
             point_time = float(item.get("time", 0))
             if trim_start <= point_time <= trim_end:
-                focus.append({**item, "time": round(point_time - trim_start, 3)})
+                manifest_focus.append({**item, "time": round(point_time - trim_start, 3)})
+        reframing_mode = settings.get("reframing_mode") or "auto"
+        if reframing_mode == "center":
+            focus = []
+        elif reframing_mode == "manual":
+            if settings.get("reframing_focus_x") is None or settings.get("reframing_focus_y") is None:
+                raise PipelineError("Manual reframing requires focus coordinates")
+            focus = [{
+                "time": 0.0,
+                "x": float(settings["reframing_focus_x"]),
+                "y": float(settings["reframing_focus_y"]),
+            }]
+        else:
+            speech_ranges = [(item["start"], item["end"]) for item in captions]
+            focus = _face_focus_keyframes(trimmed, duration, speech_ranges=speech_ranges)
+            if not focus:
+                focus = manifest_focus
         placements = []
-        for item in clip.get("broll_placements", []):
-            original_start = float(item.get("start", 0))
-            original_end = original_start + float(item.get("duration", 0))
-            overlap_start = max(trim_start, original_start)
-            overlap_end = min(trim_end, original_end)
-            if overlap_end - overlap_start < 0.25:
-                continue
-            asset_index = int(item.get("asset_index", -1))
-            asset_path = (job_dir / "broll" / f"asset-{asset_index + 1:02d}.mp4").resolve()
-            asset_path.relative_to(job_dir.resolve())
-            if asset_path.is_file():
+        if settings.get("broll_placements") is not None:
+            # Explicit placements are in trimmed-output coordinates and were
+            # validated at create time against the staged assets.
+            for item in settings["broll_placements"]:
+                asset_index = int(item["asset_index"])
+                asset_path = (job_dir / "broll" / f"asset-{asset_index + 1:02d}.mp4").resolve()
+                asset_path.relative_to(job_dir.resolve())
+                if not asset_path.is_file():
+                    raise PipelineError(f"B-roll asset {asset_index + 1} is unavailable")
                 placements.append({
                     "path": str(asset_path),
-                    "start": overlap_start - trim_start,
-                    "duration": overlap_end - overlap_start,
+                    "start": float(item["start"]),
+                    "duration": float(item["end"]) - float(item["start"]),
+                    "source_start": float(item.get("source_start", 0.0)),
+                    "volume": 0.0 if item.get("muted", True) else float(item.get("volume", 0.0)),
                 })
+        else:
+            for item in clip.get("broll_placements", []):
+                original_start = float(item.get("start", 0))
+                original_end = original_start + float(item.get("duration", 0))
+                overlap_start = max(trim_start, original_start)
+                overlap_end = min(trim_end, original_end)
+                if overlap_end - overlap_start < 0.25:
+                    continue
+                asset_index = int(item.get("asset_index", -1))
+                asset_path = (job_dir / "broll" / f"asset-{asset_index + 1:02d}.mp4").resolve()
+                asset_path.relative_to(job_dir.resolve())
+                if asset_path.is_file():
+                    placements.append({
+                        "path": str(asset_path),
+                        "start": overlap_start - trim_start,
+                        "duration": overlap_end - overlap_start,
+                        "source_start": float(item.get("source_start", 0.0) or 0.0),
+                        "volume": float(item.get("volume", 0.0) or 0.0),
+                    })
         render_source = trimmed
         cleaned = edit_dir / "cleaned-source.mp4"
+        audio_cleanup_status = "disabled"
         try:
-            if clip.get("audio_cleanup") == "applied":
+            audio_setting = settings.get("audio_cleanup")
+            if audio_setting is None:
+                do_audio_cleanup = clip.get("audio_cleanup") == "applied"
+            else:
+                do_audio_cleanup = bool(audio_setting)
+            if do_audio_cleanup:
+                loudness = settings.get("audio_loudness_target")
+                loudness_target = -16.0 if loudness is None else float(loudness)
+                noise_setting = settings.get("audio_noise_reduction")
+                noise_reduction = True if noise_setting is None else bool(noise_setting)
                 try:
-                    render_source = _clean_audio(trimmed, cleaned)
+                    render_source = _clean_audio(
+                        trimmed, cleaned,
+                        loudness_target=loudness_target, noise_reduction=noise_reduction)
+                    audio_cleanup_status = "applied"
                 except PipelineError:
                     cleaned.unlink(missing_ok=True)
                     render_source = trimmed
+                    audio_cleanup_status = "fallback_original"
             _render_with_remotion(
                 render_source, output, duration, captions,
                 settings["aspect_ratio"], focus,
-                int(clip.get("source_width", 0)), int(clip.get("source_height", 0)),
+                source_width, source_height,
                 settings["caption_style"], settings["caption_position"],
                 settings["transition"], float(settings["transition_duration"]),
                 placements, settings["brand_template"],
                 settings["brand_primary_color"], settings["brand_accent_color"], settings["brand_font_family"],
                 (edit_dir / "brand-logo.png") if settings.get("brand_logo_filename") == "brand-logo.png" else None,
+                output_fps,
+                float(settings.get("caption_font_scale") or 1.0),
+                settings.get("caption_text_color"),
+                settings.get("caption_background_color"),
+                True,
             )
         finally:
             trimmed.unlink(missing_ok=True)
             cleaned.unlink(missing_ok=True)
+        expected_width, expected_height = ASPECT_DIMENSIONS.get(
+            settings.get("aspect_ratio", "9:16"), (1080, 1920))
+        state["render"] = {
+            "width": expected_width,
+            "height": expected_height,
+            "fps": output_fps,
+            "duration_seconds": round(duration, 3),
+            "file_size_bytes": output.stat().st_size if output.is_file() else None,
+            "aspect_ratio": settings.get("aspect_ratio", "9:16"),
+            "audio_cleanup": audio_cleanup_status,
+            "reframing_mode": reframing_mode,
+        }
+        preset_id = settings.get("export_preset")
+        if preset_id:
+            metadata: dict[str, Any] = {
+                "width": expected_width,
+                "height": expected_height,
+                "fps": output_fps,
+                "duration_seconds": duration,
+                "file_bytes": output.stat().st_size if output.is_file() else None,
+            }
+            try:
+                probed = probe_media(output)
+                video = next((s for s in probed.get("streams", []) if s.get("codec_type") == "video"), {})
+                if video.get("bit_rate"):
+                    metadata["video_bitrate_mbps"] = float(video["bit_rate"]) / 1_000_000
+            except Exception:
+                pass
+            state["export_preset_result"] = validate_render_against_preset(preset_id, metadata)
         state["state"] = "COMPLETED"
         state["failure_reason"] = None
         state["output_filename"] = "rendered.mp4"
@@ -714,8 +909,8 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
             _write_edit_state(state_path, state)
             _STORE.touch(job_id)
         except Exception:
-            logging.exception("Could not persist failed edit state for %s", edit_id)
-        logging.exception("Clip edit render failed for job %s edit %s", job_id, edit_id)
+            logger.exception("Could not persist failed edit state for job_id=%s edit_id=%s", job_id, edit_id)
+        logger.exception("Clip edit render failed job_id=%s edit_id=%s", job_id, edit_id)
 
 
 def clip_edit_artifact(job_id: str, edit_id: str, workdir: Path) -> Path | None:
@@ -784,18 +979,48 @@ def _resume_interrupted_edits() -> None:
                     _write_edit_state(state_path, state)
                     _STORE.touch(job_dir.name)
                 except Exception:
-                    logging.exception("Could not persist failed edit recovery for %s", state_path)
-                logging.warning("Could not resume editor render %s: %s", state_path, exc)
+                    logger.exception("Could not persist failed edit recovery state_path=%s", state_path)
+                logger.warning("Could not resume editor render state_path=%s error=%s", state_path, exc)
+
+
+def _sweep_orphan_workspaces() -> int:
+    """Remove job directories with no DB row (crash during creation) past retention."""
+    removed = 0
+    cutoff = time.time() - _RETENTION_SECONDS
+    try:
+        entries = list(_WORKDIR.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.is_dir() or not _JOB_ID_PATTERN.fullmatch(entry.name):
+            continue
+        if _STORE.get(entry.name) is not None:
+            continue
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _cleanup_expired_jobs() -> None:
     while True:
         try:
+            stalled = _STORE.fail_stalled(_STALLED_JOB_SECONDS)
+            if stalled:
+                logger.warning("Marked %s stalled ClipForge job(s) FAILED for manual retry", stalled)
+            orphans = _sweep_orphan_workspaces()
+            if orphans:
+                logger.info("Removed %s orphaned ClipForge workspace(s)", orphans)
             removed = _STORE.cleanup_expired(_WORKDIR, _RETENTION_SECONDS)
             if removed:
-                logging.info("Expired %s ClipForge job(s) after retention window", removed)
+                logger.info("Expired %s ClipForge job(s) after retention window", removed)
         except Exception:
-            logging.exception("ClipForge job retention cleanup failed")
+            logger.exception("ClipForge job retention cleanup failed")
         time.sleep(_CLEANUP_INTERVAL_SECONDS)
 
 

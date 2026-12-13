@@ -17,7 +17,7 @@ Docker-based video processing API for the ClipForge frontend. This repository is
 - WhisperX — speech transcription and optional forced alignment.
 - PySceneDetect — content-based scene boundary detection.
 - Auto-Editor — exports its stable v1 cut list using audio activity detection; retained ranges contribute to candidate ranking.
-- Remotion — renders each extracted clip in 9:16, 1:1 or 16:9 with WhisperX-derived animated word captions, optional fades and muted B-roll overlays.
+- Remotion — renders each extracted clip in 9:16, 1:1 or 16:9 (at the snapped source frame rate) with WhisperX-derived animated word captions, optional fades and B-roll overlays. See `docs/phase2-audit.md`.
 - FFmpeg / FFprobe — media validation, accurate clip extraction and encoding.
 
 ## Implemented
@@ -31,6 +31,7 @@ Docker-based video processing API for the ClipForge frontend. This repository is
 - Editor source retention: each generated clip keeps its clean pre-caption source and face-focus metadata inside the parent job workspace; these files are excluded from the user ZIP.
 - Versioned editor state and asynchronous Remotion exports: validated trim ranges, editable word-level captions, aspect ratio, caption style/position, fade settings and four accent-color brand templates (Classic, Creator, Clean, Neon).
 - Per-clip edited MP4 rendering reuses the same Remotion composition and FFmpeg pipeline; the original generated clip remains unchanged.
+- Phase 2 rendering settings on saved edits (all optional, backward-compatible): subject-aware reframing (`reframing_mode` auto/center/manual with a stable multi-face tracker — greedy matching, presence-weighted scoring, switch hysteresis relaxed during speech, deadband and slew-rate limits — that falls back to manifest keyframes, then centre crop), caption font scale and text/background colours with per-aspect-ratio safe-area offsets, configurable FFmpeg audio cleanup (loudness target −24…−9 LUFS, optional noise reduction; the original audio remains the fallback), fade validation against trim length, and explicit B-roll placements (`broll_placements` with asset index, trimmed-output start/end, source trim and volume; `null` keeps automatic placements, `[]` disables B-roll). Output frame rate is snapped to a standard rate (24/25/30/48/50/60) and every render is ffprobe-validated for dimensions, fps, duration and audio.
 - Health and capability endpoints.
 - SQLite-backed job metadata and automatic restart recovery when a complete source file was staged before interruption.
 - Automatic workspace and database cleanup for completed/failed jobs after the retention window (default seven days); cleanup runs hourly. Creating or rendering an edit refreshes the parent job’s retention timestamp, and startup recovery only resumes edits that fit within the global worker admission limit.
@@ -42,7 +43,7 @@ Candidate scores are deterministic heuristics based on speech density, an openin
 - Job metadata and artifact references are stored in SQLite at `CLIPFORGE_DB_PATH` (default `/data/clipforge.sqlite3`). Mount persistent Hugging Face Space storage at `/data` to retain completed jobs and ZIP files across container rebuilds. On restart, jobs with a fully staged source file are automatically requeued from that local file; jobs interrupted during download are marked failed and must be resubmitted. Signed source URLs are intentionally not stored. This remains a single-container design; multiple replicas are not supported.
 - Completed and failed job records, source files, generated clips, retained editor-source media, saved edit versions and edited MP4 exports are removed after the parent job retention period. Editor state is currently persisted in the same job workspace, not yet in a separate durable user-owned editor-project table. Set `CLIPFORGE_JOB_RETENTION_SECONDS` to change it (minimum one hour); set `CLIPFORGE_CLEANUP_INTERVAL_SECONDS` to change the cleanup polling interval (minimum five minutes).
 - The job pipeline invokes WhisperX, PySceneDetect, Auto-Editor, Remotion and FFmpeg. Auto-Editor silence intervals and Remotion caption overlays are integrated, but require an end-to-end test against real source media and the target Space hardware.
-- Face-aware reframing uses sampled Haar face detection and falls back to center crop when detection is unavailable; it is not active-speaker detection or diarization. B-roll currently has automatic keyword-based placement only; manual timeline editing, source-trim controls, transitions between separate clips and stock-footage search are not implemented. Audio cleanup and clip-boundary fade are optional render settings.
+- Face-aware reframing uses sampled Haar frontal-face detection with multi-face tracking and falls back to center crop when detection is unavailable. It is not true active-speaker localization: WhisperX diarization identifies who speaks, not where they sit on screen, so speech activity only relaxes the subject-switch barrier. Profile/occluded/small faces Haar misses will not be tracked. B-roll has automatic keyword placement plus validated explicit placements, but there is no stock-footage search or timeline UI yet, and no transitions between separate clips. CPU-only Remotion renders are serialized per worker (`--concurrency=2` inside one render); frame-rate snapping never upconverts beyond 60 fps.
 - Protect the service with a strong `AVA2LON_STUDIO_API_KEY`. Do not expose it publicly without authentication, rate limiting, durable job storage and operational monitoring.
 
 ## Configuration
@@ -82,7 +83,7 @@ uvicorn api:app --host 0.0.0.0 --port 7860
 - `GET /download/{job_id}` — ZIP artifact after completion.
 - `GET /manifest/{job_id}` — completed-job manifest including editor-source references and per-clip rendering metadata.
 - `GET /clip/{job_id}/{filename}` — individual generated MP4.
-- `POST /edit/{job_id}/{filename}` — save a versioned edit. Body includes `trim_start`, `trim_end`, word-level `captions`, `aspect_ratio`, `caption_style`, `caption_position`, `transition`, `transition_duration` and `brand_template`.
+- `POST /edit/{job_id}/{filename}` — save a versioned edit. Body includes `trim_start`, `trim_end`, word-level `captions`, `aspect_ratio`, `caption_style`, `caption_position`, `transition`, `transition_duration` and `brand_template`, plus optional Phase 2 settings: `reframing_mode` (`auto`/`center`/`manual`), `reframing_focus_x`/`reframing_focus_y` (required for manual), `caption_font_scale`, `caption_text_color`, `caption_background_color`, `audio_cleanup` (true/false/null), `audio_loudness_target`, `audio_noise_reduction`, and `broll_placements`. Completed edits report additive `render` metadata (width/height/fps/duration/audio-cleanup/reframing mode).
 - `POST /edit/{job_id}/{edit_id}/render` — queue the edited MP4 render.
 - `GET /edit/{job_id}/{edit_id}` — saved edit/render status.
 - `GET /edit/{job_id}/{edit_id}/download` — edited MP4 after completion.

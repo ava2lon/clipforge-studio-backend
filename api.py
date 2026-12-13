@@ -19,6 +19,9 @@ from renderer.jobs import (
 )
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
 from renderer.highlights import validate_clip_config, validate_score_weights
+from renderer.render_config import validate_broll_placements
+from renderer.export_presets import list_export_presets, validate_export_preset_for_edit
+from renderer.feedback import DEFAULT_MAX_ADJUSTMENT, DEFAULT_MIN_POSTS_PER_PLATFORM, FeedbackConfig, evaluate_feedback
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
@@ -68,6 +71,21 @@ class CaptionEdit(BaseModel):
     text: str = Field(..., min_length=1, max_length=100)
 
 
+class BrollPlacementEdit(BaseModel):
+    asset_index: int = Field(..., ge=0, le=999, description="Index of a B-roll asset staged for this job (asset-01.mp4 is index 0)")
+    start: float = Field(..., ge=0, description="Placement start in seconds, in trimmed-output coordinates")
+    end: float = Field(..., gt=0, description="Placement end in seconds, in trimmed-output coordinates")
+    source_start: float = Field(default=0.0, ge=0, description="Start offset inside the B-roll asset, in seconds")
+    muted: bool = Field(default=True, description="True silences the B-roll audio")
+    volume: float = Field(default=0.0, ge=0, le=1, description="B-roll volume when not muted")
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> "BrollPlacementEdit":
+        if self.end <= self.start:
+            raise ValueError("B-roll placement end must be after its start")
+        return self
+
+
 class ClipEditRequest(BaseModel):
     trim_start: float = Field(..., ge=0)
     trim_end: float = Field(..., gt=0)
@@ -82,10 +100,59 @@ class ClipEditRequest(BaseModel):
     brand_accent_color: str = Field(default="#FDE047", pattern=r"^#[0-9a-fA-F]{6}$")
     brand_font_family: Literal["Arial", "Inter", "Georgia", "Verdana", "Impact"] = "Arial"
     brand_logo_url: HttpUrl | None = Field(default=None, description="Short-lived signed URL for an owner-scoped private Brand Kit raster logo")
+    # Phase 2 additive render settings; omitted values preserve prior behaviour.
+    reframing_mode: Literal["auto", "center", "manual"] = Field(
+        default="auto", description="auto tracks the active subject, center uses a centered crop, manual uses reframing_focus_x/y")
+    reframing_focus_x: float | None = Field(default=None, ge=0, le=1, description="Manual reframing focus, normalized 0-1; required when reframing_mode is manual")
+    reframing_focus_y: float | None = Field(default=None, ge=0, le=1, description="Manual reframing focus, normalized 0-1; required when reframing_mode is manual")
+    caption_font_scale: float = Field(default=1.0, ge=0.7, le=1.6, description="Caption font size multiplier")
+    caption_text_color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$", description="Caption inactive-word color; null keeps the template palette")
+    caption_background_color: str | None = Field(default=None, pattern=r"^(#[0-9a-fA-F]{6}|transparent)$", description="Caption background color or transparent; null keeps the style default")
+    audio_cleanup: bool | None = Field(default=None, description="True/false forces FFmpeg cleanup on/off; null preserves the legacy per-clip behaviour")
+    audio_loudness_target: float = Field(default=-16.0, ge=-24, le=-9, description="Loudness target in LUFS for audio cleanup")
+    audio_noise_reduction: bool = Field(default=True, description="Apply FFmpeg noise reduction during audio cleanup")
+    broll_placements: list[BrollPlacementEdit] | None = Field(
+        default=None, max_length=8,
+        description="Explicit B-roll placements in trimmed-output coordinates; null uses automatic manifest placements, [] disables B-roll")
+    export_preset: str | None = Field(
+        default=None, max_length=40,
+        description="Optional Phase 5 export preset ID (see /capabilities); its aspect ratio must match aspect_ratio")
+
+    @model_validator(mode="after")
+    def _validate_phase2_settings(self) -> "ClipEditRequest":
+        if self.trim_end <= self.trim_start:
+            raise ValueError("trim_end must be after trim_start")
+        validate_export_preset_for_edit(self.export_preset, self.aspect_ratio)
+        if self.reframing_mode == "manual" and (
+                self.reframing_focus_x is None or self.reframing_focus_y is None):
+            raise ValueError("Manual reframing requires reframing_focus_x and reframing_focus_y")
+        trim_duration = self.trim_end - self.trim_start
+        if self.transition == "fade" and self.transition_duration > trim_duration / 2:
+            raise ValueError("Transition duration must not exceed half the trimmed clip duration")
+        if self.broll_placements is not None:
+            validate_broll_placements(
+                [placement.model_dump() for placement in self.broll_placements],
+                trim_duration, None)
+        return self
 
 
 class ProbeRequest(BaseModel):
     media_path: str = Field(..., description="Path staged inside the server job workspace")
+
+
+class PerformanceRecordRequest(BaseModel):
+    clip_key: str = Field(..., min_length=1, max_length=200)
+    platform: str = Field(..., min_length=1, max_length=40)
+    views: float | None = Field(default=None, ge=0)
+    likes: float | None = Field(default=None, ge=0)
+    comments: float | None = Field(default=None, ge=0)
+    shares: float | None = Field(default=None, ge=0)
+    audience_size: float | None = Field(default=None, ge=0, description="Audience/follower count at retrieval time, when the provider returns it")
+    post_age_days: float | None = Field(default=None, ge=0)
+
+
+class FeedbackEvaluateRequest(BaseModel):
+    records: list[PerformanceRecordRequest] = Field(default_factory=list, max_length=5000)
 
 
 def _authorize(x_api_key: str | None) -> None:
@@ -136,7 +203,31 @@ def health() -> dict[str, str]:
 
 @app.get("/capabilities")
 def capabilities() -> dict[str, Any]:
-    return collect_capabilities()
+    body = collect_capabilities()
+    body["export_presets"] = list_export_presets()
+    return body
+
+
+@app.post("/feedback/evaluate")
+def feedback_evaluate(request: FeedbackEvaluateRequest, x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Evaluate verified performance records into bounded ranking adjustments.
+
+    Additive overlay on the Phase 1 AI score; never mutates scoring weights.
+    Configuration: CLIPFORGE_FEEDBACK_MIN_POSTS, CLIPFORGE_FEEDBACK_MAX_ADJUSTMENT.
+    """
+    _authorize(x_api_key)
+    try:
+        config = FeedbackConfig(
+            min_posts_per_platform=max(1, int(os.getenv("CLIPFORGE_FEEDBACK_MIN_POSTS", str(DEFAULT_MIN_POSTS_PER_PLATFORM)))),
+            max_adjustment=float(os.getenv("CLIPFORGE_FEEDBACK_MAX_ADJUSTMENT", str(DEFAULT_MAX_ADJUSTMENT))),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail="Feedback configuration is invalid") from exc
+    records = [
+        {key: value for key, value in record.model_dump().items() if value is not None}
+        for record in request.records
+    ]
+    return evaluate_feedback(records, config)
 
 
 @app.get("/metrics")
@@ -204,7 +295,7 @@ def download(job_id: str, x_api_key: str | None = Header(default=None)):
     _authorize(x_api_key)
     _validate_job_id(job_id)
     artifact = job_artifact(job_id)
-    if not artifact or not artifact.is_file():
+    if not artifact or not artifact.is_file() or artifact.stat().st_size == 0:
         raise HTTPException(status_code=409, detail="Job artifact is not ready")
     from fastapi.responses import FileResponse
     return FileResponse(artifact, media_type="application/zip", filename=f"clipforge-{job_id}.zip")
@@ -316,7 +407,7 @@ def download_clip_edit(job_id: str, edit_id: str,
     if not re.fullmatch(r"[a-f0-9]{32}", edit_id):
         raise HTTPException(status_code=400, detail="Invalid edit ID")
     artifact = clip_edit_artifact(job_id, edit_id, WORKDIR)
-    if not artifact:
+    if not artifact or artifact.stat().st_size == 0:
         raise HTTPException(status_code=409, detail="Edited export is not ready")
     return FileResponse(artifact, media_type="video/mp4", filename=f"clipforge-{job_id}-{edit_id[:8]}.mp4",
                         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})

@@ -16,7 +16,13 @@ type CaptionStyle = "karaoke" | "bold" | "minimal";
 type CaptionPosition = "top" | "center" | "bottom";
 type BrandTemplate = "classic" | "creator" | "clean" | "neon";
 type FocusKeyframe = { time: number; x: number; y: number };
-type BrollOverlay = { src: string; startSeconds: number; durationSeconds: number };
+type BrollOverlay = {
+  src: string;
+  startSeconds: number;
+  durationSeconds: number;
+  sourceStartSeconds?: number;
+  volume?: number;
+};
 type ClipForgeProps = {
   durationSeconds: number;
   captions: Caption[];
@@ -34,6 +40,10 @@ type ClipForgeProps = {
   brandAccentColor: string;
   brandFontFamily: "Arial" | "Inter" | "Georgia" | "Verdana" | "Impact";
   brandLogoSrc: string | null;
+  outputFps?: number;
+  captionFontScale?: number;
+  captionTextColor?: string | null;
+  captionBackgroundColor?: string | null;
 };
 
 const clamp = (value: number, min: number, max: number) =>
@@ -92,10 +102,14 @@ const CaptionOverlay: React.FC<{
   captions: Caption[];
   style: CaptionStyle;
   position: CaptionPosition;
+  aspectRatio: "9:16" | "1:1" | "16:9";
+  fontScale?: number;
+  textColor?: string | null;
+  backgroundColor?: string | null;
   brandTemplate: BrandTemplate;
   brandAccentColor: string;
   brandFontFamily: string;
-}> = ({ captions, style, position, brandTemplate, brandAccentColor, brandFontFamily }) => {
+}> = ({ captions, style, position, aspectRatio, fontScale, textColor, backgroundColor, brandTemplate, brandAccentColor, brandFontFamily }) => {
   const frame = useCurrentFrame();
   const { fps, height } = useVideoConfig();
   const seconds = frame / fps;
@@ -118,6 +132,7 @@ const CaptionOverlay: React.FC<{
   const isTop = position === "top";
   const isBottom = position === "bottom";
   const y = isTop ? Math.round(height * 0.12) : Math.round(height * 0.5);
+  const bottomOffset = aspectRatio === "16:9" ? 0.08 : aspectRatio === "1:1" ? 0.10 : 0.15;
   const templateAccent: Record<BrandTemplate, string> = {
     classic: "#FDE047",
     creator: "#22D3EE",
@@ -125,21 +140,29 @@ const CaptionOverlay: React.FC<{
     neon: "#F0ABFC",
   };
   const activeAccent = brandAccentColor || templateAccent[brandTemplate] || templateAccent.classic;
-  const palette = style === "karaoke"
+  const defaultPalette = style === "karaoke"
     ? { active: activeAccent, inactive: "#FFFFFF", background: "rgba(0,0,0,0.58)" }
     : style === "bold"
       ? { active: activeAccent, inactive: "#FFFFFF", background: "rgba(0,0,0,0.68)" }
       : { active: activeAccent, inactive: "#FFFFFF", background: "transparent" };
+  const palette = {
+    active: defaultPalette.active,
+    inactive: textColor || defaultPalette.inactive,
+    background: backgroundColor === undefined || backgroundColor === null
+      ? defaultPalette.background
+      : backgroundColor,
+  };
+  const scale = fontScale && fontScale > 0 ? fontScale : 1;
 
   return (
     <div style={{
       position: "absolute", left: "6%", right: "6%",
       top: isTop || position === "center" ? y : undefined,
-      bottom: isBottom ? Math.round(height * 0.12) : undefined,
+      bottom: isBottom ? Math.round(height * bottomOffset) : undefined,
       transform: position === "center" ? "translateY(-50%)" : undefined,
       display: "flex", justifyContent: "center", flexWrap: "wrap",
       gap: "0.22em", textAlign: "center",
-      fontFamily: brandFontFamily + ", sans-serif", fontSize: "clamp(30px, 5.4vw, 68px)",
+      fontFamily: brandFontFamily + ", sans-serif", fontSize: `calc(clamp(30px, 5.4vw, 68px) * ${scale})`,
       fontWeight: 900, lineHeight: 1.16,
       letterSpacing: style === "minimal" ? "0.01em" : "-0.025em",
       color: "#fff", textShadow: "0 3px 14px rgba(0,0,0,0.95)",
@@ -176,7 +199,8 @@ const BrollOverlayLayer: React.FC<{ overlays: BrollOverlay[] }> = ({ overlays })
           <Sequence key={overlay.src + "-" + index} from={from} durationInFrames={durationInFramesForOverlay}>
             <OffthreadVideo
               src={staticFile(overlay.src)}
-              volume={0}
+              startFrom={Math.max(0, Math.round((overlay.sourceStartSeconds ?? 0) * fps))}
+              volume={overlay.volume ?? 0}
               style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "50% 50%" }}
             />
           </Sequence>
@@ -187,7 +211,8 @@ const BrollOverlayLayer: React.FC<{ overlays: BrollOverlay[] }> = ({ overlays })
 };
 
 const ClipForgeComposition: React.FC<ClipForgeProps> = ({
-  captions, focusKeyframes, sourceWidth, sourceHeight, captionStyle, captionPosition,
+  captions, aspectRatio, focusKeyframes, sourceWidth, sourceHeight, captionStyle, captionPosition,
+  captionFontScale, captionTextColor, captionBackgroundColor,
   transition, transitionDurationSeconds, brollOverlays, brandTemplate,
   brandPrimaryColor, brandAccentColor, brandFontFamily, brandLogoSrc,
 }) => {
@@ -233,7 +258,7 @@ const ClipForgeComposition: React.FC<ClipForgeProps> = ({
         />
       ) : null}
       <BrollOverlayLayer overlays={brollOverlays || []} />
-      <CaptionOverlay captions={captions} style={captionStyle} position={captionPosition} brandTemplate={brandTemplate} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} />
+      <CaptionOverlay captions={captions} style={captionStyle} position={captionPosition} aspectRatio={aspectRatio} fontScale={captionFontScale} textColor={captionTextColor} backgroundColor={captionBackgroundColor} brandTemplate={brandTemplate} brandAccentColor={brandAccentColor} brandFontFamily={brandFontFamily} />
     </AbsoluteFill>
   );
 };
@@ -246,14 +271,16 @@ export const RemotionRoot: React.FC = () => (
     fps={30}
     width={1080}
     height={1920}
-    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial", brandLogoSrc: null }}
+    defaultProps={{ durationSeconds: 5, captions: [], aspectRatio: "9:16", focusKeyframes: [], sourceWidth: 0, sourceHeight: 0, captionStyle: "karaoke", captionPosition: "bottom", transition: "none", transitionDurationSeconds: 0.5, brollOverlays: [], brandTemplate: "classic", brandPrimaryColor: "#080b12", brandAccentColor: "#FDE047", brandFontFamily: "Arial", brandLogoSrc: null, outputFps: 30, captionFontScale: 1, captionTextColor: null, captionBackgroundColor: null }}
     calculateMetadata={({ props }) => {
       const dimensions = props.aspectRatio === "16:9" ? { width: 1920, height: 1080 }
         : props.aspectRatio === "1:1" ? { width: 1080, height: 1080 }
         : { width: 1080, height: 1920 };
+      const fps = Math.min(60, Math.max(12, Math.round(props.outputFps || 30)));
       return {
         ...dimensions,
-        durationInFrames: Math.max(1, Math.ceil(props.durationSeconds * 30)),
+        fps,
+        durationInFrames: Math.max(1, Math.ceil(props.durationSeconds * fps)),
       };
     }}
   />
