@@ -593,7 +593,7 @@ _REMOTION_BIN = _BACKEND_ROOT / "remotion" / "node_modules" / ".bin" / "remotion
 
 
 @pytest.mark.skipif(
-    os.getenv("CLIPFORGE_E2E_RENDER") != "1"
+    os.getenv("CLIPFORGE_E2E_RENDER") != "1",
     reason="requires CLIPFORGE_E2E_RENDER=1, ffmpeg/ffprobe and installed Remotion deps",
 )
 def test_e2e_render_all_aspect_ratios(tmp_path):
