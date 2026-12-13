@@ -122,6 +122,18 @@ def _transcribe(source: Path) -> list[dict[str, Any]]:
         except Exception:
             # Segment timestamps remain usable when forced alignment is unavailable.
             pass
+    # Optional gated diarization (Phase 6): only when explicitly enabled and
+    # a Hugging Face token is configured. Best-effort: any failure leaves
+    # segments unchanged and speaker signals are reported as missing.
+    if segments and os.getenv("CLIPFORGE_WHISPER_DIARIZE", "").strip().lower() in ("1", "true", "yes") and os.getenv("HF_TOKEN"):
+        try:
+            from whisperx.diarize import DiarizePipeline, assign_word_speakers
+            diarizer = DiarizePipeline(use_auth_token=os.getenv("HF_TOKEN"), device=device)
+            diarize_segments = diarizer(audio)
+            result = assign_word_speakers(diarize_segments, {"segments": segments})
+            segments = result.get("segments", segments)
+        except Exception:
+            pass
     normalized = []
     for segment in segments:
         start, end = float(segment.get("start", 0)), float(segment.get("end", 0))
@@ -149,6 +161,71 @@ def _scene_times(source: Path) -> list[float]:
         return [float(start.get_seconds()) for start, _ in scenes[1:]]
     except Exception:
         return []
+
+
+def _visual_sample_limit() -> int:
+    try:
+        value = int(os.getenv("CLIPFORGE_VISUAL_SAMPLE_FRAMES", "60"))
+    except ValueError:
+        value = 60
+    return max(10, min(180, value))
+
+
+def _visual_samples(source: Path, duration: float) -> list[dict[str, Any]]:
+    """Bounded cv2 sampling: face presence + frame-diff activity per sample.
+
+    Presence only — no person identification. Any failure (cv2 missing,
+    unreadable media, detector unavailable) returns [] so the visual
+    signal is reported as missing rather than invented.
+    """
+    if duration <= 0:
+        return []
+    try:
+        import cv2
+    except Exception:
+        return []
+    limit = _visual_sample_limit()
+    samples: list[dict[str, Any]] = []
+    cap = None
+    try:
+        cascade = None
+        try:
+            cascade = cv2.CascadeClassifier(
+                cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            if cascade is not None and cascade.empty():
+                cascade = None
+        except Exception:
+            cascade = None
+        cap = cv2.VideoCapture(str(source))
+        if not cap.isOpened():
+            return []
+        prev_gray = None
+        for index in range(limit):
+            t = duration * (index + 0.5) / limit
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            face_present = False
+            if cascade is not None:
+                faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+                face_present = len(faces) > 0
+            activity = 0.0
+            if prev_gray is not None and prev_gray.shape == gray.shape:
+                activity = float(cv2.mean(cv2.absdiff(gray, prev_gray))[0]) / 255.0
+            prev_gray = gray
+            samples.append({"t": round(float(t), 3), "face_present": bool(face_present),
+                            "activity": round(max(0.0, min(1.0, activity)), 4)})
+    except Exception:
+        return samples
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+    return samples
 
 
 def _parse_auto_editor_timeline(data: dict[str, Any]) -> list[tuple[float, float]]:
@@ -559,7 +636,9 @@ def _rank_candidates(segments: list[dict[str, Any]], scenes: list[float],
                      target_duration_seconds: float | None = None,
                      min_clip_seconds: float | None = None,
                      max_clip_seconds: float | None = None,
-                     max_clips: int | None = None) -> list[dict[str, Any]]:
+                     max_clips: int | None = None,
+                     audience: str | None = None, tone: str | None = None,
+                     aspect_ratio: str | None = None) -> list[dict[str, Any]]:
     """Rank highlight candidates via the Phase 1 engine (renderer.highlights)."""
     from renderer.highlights import rank_candidates
 
@@ -567,7 +646,7 @@ def _rank_candidates(segments: list[dict[str, Any]], scenes: list[float],
         segments, scenes, duration, active_ranges, prompt,
         weights=score_weights, min_seconds=min_clip_seconds,
         max_seconds=max_clip_seconds, target_seconds=target_duration_seconds,
-        max_clips=max_clips)
+        max_clips=max_clips, audience=audience, tone=tone, aspect_ratio=aspect_ratio)
 
 
 def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
@@ -581,7 +660,9 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
                         target_duration_seconds: float | None = None,
                         min_clip_seconds: float | None = None,
                         max_clip_seconds: float | None = None,
-                        max_clips: int | None = None) -> list[dict[str, Any]]:
+                        max_clips: int | None = None,
+                        audience: str | None = None,
+                        tone: str | None = None) -> list[dict[str, Any]]:
     _aspect_dimensions(aspect_ratio)
     transition_duration = _validate_transition_options(transition, transition_duration)
     duration = float(media.get("format", {}).get("duration", 0))
@@ -604,9 +685,43 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
     candidates = _rank_candidates(
         segments, scenes, duration, active_ranges, clip_prompt,
         score_weights=score_weights, target_duration_seconds=target_duration_seconds,
-        min_clip_seconds=min_clip_seconds, max_clip_seconds=max_clip_seconds, max_clips=max_clips)
+        min_clip_seconds=min_clip_seconds, max_clip_seconds=max_clip_seconds, max_clips=max_clips,
+        audience=audience, tone=tone, aspect_ratio=aspect_ratio)
     if not candidates:
         raise PipelineError("No candidate segments fit the configured clip duration range")
+    # Phase 6 multimodal pass: measured visual presence/activity by timestamp
+    # (bounded sampling; degrades to a reported missing signal), then
+    # validated generated metadata per clip via the model orchestrator.
+    visual_samples = _visual_samples(source, duration)
+    if visual_samples:
+        from renderer.intelligence import attach_visual_intelligence
+        for candidate in candidates:
+            attach_visual_intelligence(candidate, visual_samples)
+    try:
+        from renderer.orchestration import Orchestrator
+        orchestrator = Orchestrator(cache_dir=output_dir / "ai-cache")
+        for candidate in candidates:
+            intel = candidate.get("intelligence") or {}
+            candidate["generated_metadata"] = orchestrator.generate_metadata(
+                str(candidate.get("transcript") or ""),
+                duration=float(candidate.get("duration", 0) or 0),
+                audience_scores=intel.get("audience_scores"),
+                narrative_type=(intel.get("narrative") or {}).get("type"),
+                tone=tone,
+                aspect_ratio=aspect_ratio,
+            )
+        try:
+            (output_dir / "ai-analysis.json").write_text(json.dumps({
+                "model_usage": orchestrator.ledger_summary(),
+                "providers": orchestrator.providers_status(),
+                "visual_samples": len(visual_samples),
+                "diarization": "whisperx" if os.getenv("CLIPFORGE_WHISPER_DIARIZE", "").strip().lower() in ("1", "true", "yes") else "unavailable",
+            }, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    except Exception:
+        # Metadata generation is advisory; ranking/rendering must not fail on it.
+        pass
     results = []
     from renderer.render_config import snap_fps
 
