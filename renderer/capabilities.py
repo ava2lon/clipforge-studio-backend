@@ -45,6 +45,7 @@ def collect_capabilities() -> dict[str, Any]:
     modules = {
         "pyscenedetect": "scenedetect",
         "whisperx": "whisperx",
+        "opencv": "cv2",
     }
     return {
         "ffmpeg": {"available": shutil.which("ffmpeg") is not None, "version": _version("ffmpeg")},

@@ -17,6 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: .
+      # Enables the real FFmpeg+Remotion render test (all three aspect
+      # ratios) in tests/test_rendering.py; skipped locally by default.
+      CLIPFORGE_E2E_RENDER: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -19,6 +19,7 @@ from renderer.jobs import (
 )
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
 from renderer.highlights import validate_clip_config, validate_score_weights
+from renderer.render_config import validate_broll_placements
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
@@ -68,6 +69,21 @@ class CaptionEdit(BaseModel):
     text: str = Field(..., min_length=1, max_length=100)
 
 
+class BrollPlacementEdit(BaseModel):
+    asset_index: int = Field(..., ge=0, le=999, description="Index of a B-roll asset staged for this job (asset-01.mp4 is index 0)")
+    start: float = Field(..., ge=0, description="Placement start in seconds, in trimmed-output coordinates")
+    end: float = Field(..., gt=0, description="Placement end in seconds, in trimmed-output coordinates")
+    source_start: float = Field(default=0.0, ge=0, description="Start offset inside the B-roll asset, in seconds")
+    muted: bool = Field(default=True, description="True silences the B-roll audio")
+    volume: float = Field(default=0.0, ge=0, le=1, description="B-roll volume when not muted")
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> "BrollPlacementEdit":
+        if self.end <= self.start:
+            raise ValueError("B-roll placement end must be after its start")
+        return self
+
+
 class ClipEditRequest(BaseModel):
     trim_start: float = Field(..., ge=0)
     trim_end: float = Field(..., gt=0)
@@ -82,6 +98,36 @@ class ClipEditRequest(BaseModel):
     brand_accent_color: str = Field(default="#FDE047", pattern=r"^#[0-9a-fA-F]{6}$")
     brand_font_family: Literal["Arial", "Inter", "Georgia", "Verdana", "Impact"] = "Arial"
     brand_logo_url: HttpUrl | None = Field(default=None, description="Short-lived signed URL for an owner-scoped private Brand Kit raster logo")
+    # Phase 2 additive render settings; omitted values preserve prior behaviour.
+    reframing_mode: Literal["auto", "center", "manual"] = Field(
+        default="auto", description="auto tracks the active subject, center uses a centered crop, manual uses reframing_focus_x/y")
+    reframing_focus_x: float | None = Field(default=None, ge=0, le=1, description="Manual reframing focus, normalized 0-1; required when reframing_mode is manual")
+    reframing_focus_y: float | None = Field(default=None, ge=0, le=1, description="Manual reframing focus, normalized 0-1; required when reframing_mode is manual")
+    caption_font_scale: float = Field(default=1.0, ge=0.7, le=1.6, description="Caption font size multiplier")
+    caption_text_color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$", description="Caption inactive-word color; null keeps the template palette")
+    caption_background_color: str | None = Field(default=None, pattern=r"^(#[0-9a-fA-F]{6}|transparent)$", description="Caption background color or transparent; null keeps the style default")
+    audio_cleanup: bool | None = Field(default=None, description="True/false forces FFmpeg cleanup on/off; null preserves the legacy per-clip behaviour")
+    audio_loudness_target: float = Field(default=-16.0, ge=-24, le=-9, description="Loudness target in LUFS for audio cleanup")
+    audio_noise_reduction: bool = Field(default=True, description="Apply FFmpeg noise reduction during audio cleanup")
+    broll_placements: list[BrollPlacementEdit] | None = Field(
+        default=None, max_length=8,
+        description="Explicit B-roll placements in trimmed-output coordinates; null uses automatic manifest placements, [] disables B-roll")
+
+    @model_validator(mode="after")
+    def _validate_phase2_settings(self) -> "ClipEditRequest":
+        if self.trim_end <= self.trim_start:
+            raise ValueError("trim_end must be after trim_start")
+        if self.reframing_mode == "manual" and (
+                self.reframing_focus_x is None or self.reframing_focus_y is None):
+            raise ValueError("Manual reframing requires reframing_focus_x and reframing_focus_y")
+        trim_duration = self.trim_end - self.trim_start
+        if self.transition == "fade" and self.transition_duration > trim_duration / 2:
+            raise ValueError("Transition duration must not exceed half the trimmed clip duration")
+        if self.broll_placements is not None:
+            validate_broll_placements(
+                [placement.model_dump() for placement in self.broll_placements],
+                trim_duration, None)
+        return self
 
 
 class ProbeRequest(BaseModel):

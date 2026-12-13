@@ -60,7 +60,8 @@ def extract_clip(source: str | Path, output: str | Path, start: float, end: floa
     return dst
 
 
-def _clean_audio(source: Path, output: Path) -> Path:
+def _clean_audio(source: Path, output: Path, loudness_target: float = -16.0,
+                 noise_reduction: bool = True) -> Path:
     """Denoise, remove low/high rumble and normalize speech loudness."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -71,13 +72,12 @@ def _clean_audio(source: Path, output: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(output_path.stem + ".part.mp4")
     temporary.unlink(missing_ok=True)
-    filters = (
-        "aresample=48000,"
-        "highpass=f=80,"
-        "lowpass=f=12000,"
-        "afftdn=nr=10:nf=-25:tn=1,"
-        "loudnorm=I=-16:TP=-1.5:LRA=11"
-    )
+    from renderer.render_config import build_audio_filters
+
+    try:
+        filters = build_audio_filters(loudness_target, noise_reduction)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
     try:
         proc = subprocess.run(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
@@ -210,19 +210,21 @@ def _active_ratio(start: float, end: float, ranges: list[tuple[float, float]]) -
 
 
 def _validate_transition_options(transition: str, duration: float) -> float:
-    if transition not in {"none", "fade"}:
-        raise PipelineError("Transition must be none or fade")
-    if not 0.0 <= duration <= 1.5:
-        raise PipelineError("Transition duration must be between 0 and 1.5 seconds")
-    return 0.0 if transition == "none" else float(duration)
+    from renderer.render_config import validate_transition_options
+
+    try:
+        return validate_transition_options(transition, duration)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
 
 
 def _aspect_dimensions(aspect_ratio: str) -> tuple[int, int]:
-    dimensions = {"9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080)}
+    from renderer.render_config import aspect_dimensions
+
     try:
-        return dimensions[aspect_ratio]
-    except KeyError as exc:
-        raise PipelineError("Aspect ratio must be one of 9:16, 1:1, or 16:9") from exc
+        return aspect_dimensions(aspect_ratio)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
 
 
 
@@ -242,12 +244,21 @@ def _smooth_focus_keyframes(points: list[dict[str, float]], radius: int = 2) -> 
     return smoothed
 
 
-def _face_focus_keyframes(source: Path, duration: float, sample_limit: int = 600) -> list[dict[str, float]]:
-    """Sample frames and track the largest detected face; return [] for center-crop fallback."""
+def _face_focus_keyframes(source: Path, duration: float, sample_limit: int = 600,
+                          speech_ranges: list[tuple[float, float]] | None = None) -> list[dict[str, float]]:
+    """Sample frames, track faces and follow the active subject.
+
+    All frontal faces are matched across samples by the pure tracker in
+    renderer.render_config (hysteresis + deadband + slew clamp), rather than
+    always following the single largest face.  Returns [] when no face is
+    detected, which the renderer treats as the centered-crop fallback.
+    """
     if duration <= 0:
         return []
     try:
         import cv2
+        from renderer.render_config import track_subject_keyframes
+
         capture = cv2.VideoCapture(str(source))
         if not capture.isOpened():
             capture.release()
@@ -258,11 +269,12 @@ def _face_focus_keyframes(source: Path, duration: float, sample_limit: int = 600
             if detector.empty():
                 return []
             interval = max(1.0, duration / max(1, sample_limit - 1))
-            points: list[dict[str, float]] = []
+            samples: list[tuple[float, list[tuple[float, float, float]]]] = []
             sample_time = 0.0
-            while sample_time < duration and len(points) < sample_limit:
+            while sample_time < duration and len(samples) < sample_limit:
                 capture.set(cv2.CAP_PROP_POS_MSEC, sample_time * 1000.0)
                 ok, frame = capture.read()
+                detections: list[tuple[float, float, float]] = []
                 if ok and frame is not None and frame.size:
                     height, width = frame.shape[:2]
                     if width > 640:
@@ -272,23 +284,75 @@ def _face_focus_keyframes(source: Path, duration: float, sample_limit: int = 600
                     faces = detector.detectMultiScale(
                         gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24)
                     )
-                    if len(faces):
-                        x, y, face_width, face_height = max(
-                            faces, key=lambda box: int(box[2]) * int(box[3])
-                        )
-                        frame_height, frame_width = gray.shape[:2]
-                        points.append({
-                            "time": sample_time,
-                            "x": min(1.0, max(0.0, (float(x) + float(face_width) / 2) / frame_width)),
-                            "y": min(1.0, max(0.0, (float(y) + float(face_height) / 2) / frame_height)),
-                        })
+                    frame_height, frame_width = gray.shape[:2]
+                    for x, y, face_width, face_height in faces:
+                        detections.append((
+                            min(1.0, max(0.0, (float(x) + float(face_width) / 2) / frame_width)),
+                            min(1.0, max(0.0, (float(y) + float(face_height) / 2) / frame_height)),
+                            (float(face_width) * float(face_height)) / max(1.0, frame_width * frame_height),
+                        ))
+                samples.append((sample_time, detections))
                 sample_time += interval
-            return _smooth_focus_keyframes(points)
+            return _smooth_focus_keyframes(track_subject_keyframes(samples, speech_ranges))
         finally:
             capture.release()
     except Exception:
         # Face tracking is an enhancement; render remains available with a centered crop.
         return []
+
+
+def _validate_rendered_output(path: Path, expected_width: int, expected_height: int,
+                              expected_duration: float, expected_fps: float = 30.0,
+                              expect_audio: bool | None = None) -> dict[str, Any] | None:
+    """Probe a rendered file and verify dimensions, fps, duration and audio.
+
+    Returns render metadata, or None when ffprobe is unavailable (validation
+    is skipped rather than failing an otherwise good render).  Raises
+    PipelineError when the output exists but does not match expectations.
+    """
+    try:
+        media = probe_media(path)
+    except Exception:
+        return None
+    streams = media.get("streams", [])
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    if video is None:
+        raise PipelineError("Rendered output failed validation: no video stream")
+    width, height = int(video.get("width", 0)), int(video.get("height", 0))
+    if (width, height) != (expected_width, expected_height):
+        raise PipelineError(
+            f"Rendered output failed validation: expected {expected_width}x{expected_height}, "
+            f"got {width}x{height}")
+    output_fps = None
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        raw = video.get(key)
+        if raw:
+            try:
+                output_fps = float(Fraction(raw))
+                break
+            except Exception:
+                continue
+    if output_fps and expected_fps and abs(output_fps - expected_fps) > max(0.6, expected_fps * 0.02):
+        raise PipelineError(
+            f"Rendered output failed validation: expected fps {expected_fps}, got {output_fps}")
+    duration = float(media.get("format", {}).get("duration", 0) or 0)
+    tolerance = max(0.6, 2.0 / max(1.0, float(expected_fps or 30.0)))
+    if duration <= 0 or abs(duration - expected_duration) > tolerance:
+        raise PipelineError(
+            f"Rendered output failed validation: expected duration {expected_duration}, got {duration}")
+    audio_stream = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+    if expect_audio is True and audio_stream is None:
+        raise PipelineError("Rendered output failed validation: audio stream is missing")
+    return {
+        "width": width,
+        "height": height,
+        "fps": round(output_fps, 3) if output_fps else float(expected_fps or 30.0),
+        "duration_seconds": round(duration, 3),
+        "file_size_bytes": Path(path).stat().st_size,
+        "video_codec": video.get("codec_name"),
+        "audio_codec": audio_stream.get("codec_name") if audio_stream else None,
+        "has_audio": audio_stream is not None,
+    }
 
 def _render_with_remotion(source: Path, output: Path, duration: float,
                           captions: list[dict[str, Any]], aspect_ratio: str = "9:16",
@@ -301,13 +365,22 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                           brand_primary_color: str = "#080b12",
                           brand_accent_color: str = "#FDE047",
                           brand_font_family: str = "Arial",
-                          brand_logo: Path | None = None) -> Path:
+                          brand_logo: Path | None = None,
+                          output_fps: float | None = None,
+                          caption_font_scale: float = 1.0,
+                          caption_text_color: str | None = None,
+                          caption_background_color: str | None = None,
+                          expect_audio: bool | None = None) -> Path:
     # Remotion's public/clip.mp4, props file and output path are shared by all workers.
     with _REMOTION_LOCK:
         project = Path(__file__).resolve().parents[1] / "remotion"
         package = project / "node_modules" / ".bin" / "remotion"
         if not package.is_file():
             raise PipelineError("Remotion dependencies are not installed in the container")
+        from renderer.render_config import snap_fps
+
+        expected_width, expected_height = _aspect_dimensions(aspect_ratio)
+        snapped_fps = snap_fps(output_fps) if output_fps is not None else 30.0
         public_dir = project / "public"
         public_dir.mkdir(parents=True, exist_ok=True)
         public_media = public_dir / "clip.mp4"
@@ -339,6 +412,8 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                     "src": f"broll/{public_asset.name}",
                     "startSeconds": overlay["start"],
                     "durationSeconds": overlay["duration"],
+                    "sourceStartSeconds": float(overlay.get("source_start", overlay.get("sourceStartSeconds", 0.0)) or 0.0),
+                    "volume": float(overlay.get("volume", 0.0) or 0.0),
                 })
             props_path.write_text(json.dumps({
                 "durationSeconds": duration,
@@ -357,6 +432,10 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
                 "brandAccentColor": brand_accent_color,
                 "brandFontFamily": brand_font_family,
                 "brandLogoSrc": "brand-logo.png" if logo_copied else None,
+                "outputFps": snapped_fps,
+                "captionFontScale": float(caption_font_scale or 1.0),
+                "captionTextColor": caption_text_color,
+                "captionBackgroundColor": caption_background_color,
             }),
                                   encoding="utf-8")
             rendered.unlink(missing_ok=True)
@@ -367,6 +446,18 @@ def _render_with_remotion(source: Path, output: Path, duration: float,
             )
             if proc.returncode != 0 or not rendered.is_file() or rendered.stat().st_size == 0:
                 raise PipelineError("Remotion render failed: " + (proc.stderr or proc.stdout)[-2500:])
+            expected_audio = expect_audio
+            if expected_audio is None:
+                try:
+                    source_media = probe_media(source)
+                    expected_audio = any(
+                        stream.get("codec_type") == "audio"
+                        for stream in source_media.get("streams", []))
+                except Exception:
+                    expected_audio = None
+            _validate_rendered_output(
+                rendered, expected_width, expected_height, float(duration),
+                snapped_fps, expected_audio)
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(rendered), str(output))
             return output
@@ -517,11 +608,20 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
     if not candidates:
         raise PipelineError("No candidate segments fit the configured clip duration range")
     results = []
+    from renderer.render_config import snap_fps
+
+    output_width, output_height = _aspect_dimensions(aspect_ratio)
     for index, candidate in enumerate(candidates, 1):
         name = f"clip-{index:02d}.mp4"
         raw_path = extract_clip(source, output_dir / f"raw-{name}", candidate["start"], candidate["end"])
         video_stream = next(stream for stream in streams if stream.get("codec_type") == "video")
-        focus_keyframes = _face_focus_keyframes(raw_path, candidate["duration"])
+        speech_ranges = [
+            (float(item.get("start", 0.0)), float(item.get("end", 0.0)))
+            for item in candidate.get("captions", [])
+            if float(item.get("end", 0.0)) > float(item.get("start", 0.0))
+        ]
+        focus_keyframes = _face_focus_keyframes(
+            raw_path, candidate["duration"], speech_ranges=speech_ranges)
         cleaned_path = output_dir / f"cleaned-{name}"
         render_source = raw_path
         audio_cleanup_status = "disabled"
@@ -541,16 +641,30 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
             shutil.copy2(raw_path, editor_source_path)
             source_width = int(video_stream.get("width", 0))
             source_height = int(video_stream.get("height", 0))
+            try:
+                source_fps = float(Fraction(video_stream.get("avg_frame_rate") or "30/1"))
+            except Exception:
+                source_fps = 30.0
+            output_fps = snap_fps(source_fps)
             path = _render_with_remotion(render_source, output_dir / name, candidate["duration"],
                                          candidate.get("captions", []), aspect_ratio, focus_keyframes,
                                          source_width, source_height, caption_style, caption_position,
-                                         transition, transition_duration, broll_placements)
+                                         transition, transition_duration, broll_placements,
+                                         "classic", "#080b12", "#FDE047", "Arial", None,
+                                         output_fps, 1.0, None, None, True)
         finally:
             raw_path.unlink(missing_ok=True)
             cleaned_path.unlink(missing_ok=True)
         results.append({**candidate, "name": name, "path": str(path),
                         "editor_source": f"editor-source/{name}",
                         "source_width": source_width, "source_height": source_height,
+                        "render": {
+                            "width": output_width,
+                            "height": output_height,
+                            "fps": output_fps,
+                            "aspect_ratio": aspect_ratio,
+                            "duration_seconds": candidate["duration"],
+                        },
                         "focus_keyframes": focus_keyframes,
                         "scene_detection": "PySceneDetect",
                         "reframing": "face-aware" if focus_keyframes else "center-fallback",
