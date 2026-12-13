@@ -21,6 +21,7 @@ from typing import Any
 
 from renderer.job_store import JobStore
 from renderer.failure_policy import classify_failure, is_retryable
+from renderer.export_presets import validate_export_preset_for_edit, validate_render_against_preset
 from renderer.pipeline import PipelineError, _clean_audio, _face_focus_keyframes, _render_with_remotion, analyze_and_extract, probe_media
 from renderer.highlights import SCORE_DISCLAIMER, load_score_weights, normalized_weights, resolve_selection_config, validate_clip_config, validate_score_weights
 from renderer.render_config import ASPECT_DIMENSIONS, build_audio_filters, snap_fps, validate_broll_placements, validate_caption_settings, validate_transition_options
@@ -552,6 +553,8 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
             raise ValueError(f"{key} must be a six-digit HEX color")
     if settings["brand_font_family"] not in {"Arial", "Inter", "Georgia", "Verdana", "Impact"}:
         raise ValueError("Unsupported brand font family")
+    validate_export_preset_for_edit(settings.get("export_preset"), settings.get("aspect_ratio", "9:16"))
+    settings["export_preset"] = settings.get("export_preset") or None
     # Phase 2 render settings: additive and validated; omitted values keep
     # the pre-Phase-2 behaviour (auto reframing with manifest fallback,
     # template captions, legacy audio handling, manifest B-roll).
@@ -872,6 +875,23 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
             "audio_cleanup": audio_cleanup_status,
             "reframing_mode": reframing_mode,
         }
+        preset_id = settings.get("export_preset")
+        if preset_id:
+            metadata: dict[str, Any] = {
+                "width": expected_width,
+                "height": expected_height,
+                "fps": output_fps,
+                "duration_seconds": duration,
+                "file_bytes": output.stat().st_size if output.is_file() else None,
+            }
+            try:
+                probed = probe_media(output)
+                video = next((s for s in probed.get("streams", []) if s.get("codec_type") == "video"), {})
+                if video.get("bit_rate"):
+                    metadata["video_bitrate_mbps"] = float(video["bit_rate"]) / 1_000_000
+            except Exception:
+                pass
+            state["export_preset_result"] = validate_render_against_preset(preset_id, metadata)
         state["state"] = "COMPLETED"
         state["failure_reason"] = None
         state["output_filename"] = "rendered.mp4"

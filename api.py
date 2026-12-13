@@ -20,6 +20,8 @@ from renderer.jobs import (
 from renderer.ingestion import SourceAccessRequired, ensure_supported_ingestion_source
 from renderer.highlights import validate_clip_config, validate_score_weights
 from renderer.render_config import validate_broll_placements
+from renderer.export_presets import list_export_presets, validate_export_preset_for_edit
+from renderer.feedback import DEFAULT_MAX_ADJUSTMENT, DEFAULT_MIN_POSTS_PER_PLATFORM, FeedbackConfig, evaluate_feedback
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
@@ -112,11 +114,15 @@ class ClipEditRequest(BaseModel):
     broll_placements: list[BrollPlacementEdit] | None = Field(
         default=None, max_length=8,
         description="Explicit B-roll placements in trimmed-output coordinates; null uses automatic manifest placements, [] disables B-roll")
+    export_preset: str | None = Field(
+        default=None, max_length=40,
+        description="Optional Phase 5 export preset ID (see /capabilities); its aspect ratio must match aspect_ratio")
 
     @model_validator(mode="after")
     def _validate_phase2_settings(self) -> "ClipEditRequest":
         if self.trim_end <= self.trim_start:
             raise ValueError("trim_end must be after trim_start")
+        validate_export_preset_for_edit(self.export_preset, self.aspect_ratio)
         if self.reframing_mode == "manual" and (
                 self.reframing_focus_x is None or self.reframing_focus_y is None):
             raise ValueError("Manual reframing requires reframing_focus_x and reframing_focus_y")
@@ -132,6 +138,21 @@ class ClipEditRequest(BaseModel):
 
 class ProbeRequest(BaseModel):
     media_path: str = Field(..., description="Path staged inside the server job workspace")
+
+
+class PerformanceRecordRequest(BaseModel):
+    clip_key: str = Field(..., min_length=1, max_length=200)
+    platform: str = Field(..., min_length=1, max_length=40)
+    views: float | None = Field(default=None, ge=0)
+    likes: float | None = Field(default=None, ge=0)
+    comments: float | None = Field(default=None, ge=0)
+    shares: float | None = Field(default=None, ge=0)
+    audience_size: float | None = Field(default=None, ge=0, description="Audience/follower count at retrieval time, when the provider returns it")
+    post_age_days: float | None = Field(default=None, ge=0)
+
+
+class FeedbackEvaluateRequest(BaseModel):
+    records: list[PerformanceRecordRequest] = Field(default_factory=list, max_length=5000)
 
 
 def _authorize(x_api_key: str | None) -> None:
@@ -182,7 +203,31 @@ def health() -> dict[str, str]:
 
 @app.get("/capabilities")
 def capabilities() -> dict[str, Any]:
-    return collect_capabilities()
+    body = collect_capabilities()
+    body["export_presets"] = list_export_presets()
+    return body
+
+
+@app.post("/feedback/evaluate")
+def feedback_evaluate(request: FeedbackEvaluateRequest, x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Evaluate verified performance records into bounded ranking adjustments.
+
+    Additive overlay on the Phase 1 AI score; never mutates scoring weights.
+    Configuration: CLIPFORGE_FEEDBACK_MIN_POSTS, CLIPFORGE_FEEDBACK_MAX_ADJUSTMENT.
+    """
+    _authorize(x_api_key)
+    try:
+        config = FeedbackConfig(
+            min_posts_per_platform=max(1, int(os.getenv("CLIPFORGE_FEEDBACK_MIN_POSTS", str(DEFAULT_MIN_POSTS_PER_PLATFORM)))),
+            max_adjustment=float(os.getenv("CLIPFORGE_FEEDBACK_MAX_ADJUSTMENT", str(DEFAULT_MAX_ADJUSTMENT))),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail="Feedback configuration is invalid") from exc
+    records = [
+        {key: value for key, value in record.model_dump().items() if value is not None}
+        for record in request.records
+    ]
+    return evaluate_feedback(records, config)
 
 
 @app.get("/metrics")
