@@ -594,12 +594,16 @@ _REMOTION_BIN = _BACKEND_ROOT / "remotion" / "node_modules" / ".bin" / "remotion
 
 @pytest.mark.skipif(
     os.getenv("CLIPFORGE_E2E_RENDER") != "1"
-    or not shutil.which("ffmpeg")
-    or not shutil.which("ffprobe")
-    or not _REMOTION_BIN.is_file(),
     reason="requires CLIPFORGE_E2E_RENDER=1, ffmpeg/ffprobe and installed Remotion deps",
 )
 def test_e2e_render_all_aspect_ratios(tmp_path):
+    missing = [name for name, present in (
+        ("ffmpeg", shutil.which("ffmpeg")),
+        ("ffprobe", shutil.which("ffprobe")),
+        ("remotion CLI", _REMOTION_BIN.is_file()),
+    ) if not present]
+    if missing:
+        pytest.fail("CLIPFORGE_E2E_RENDER=1 but missing prerequisites: " + ", ".join(missing))
     source = tmp_path / "source.mp4"
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
