@@ -8,6 +8,21 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from renderer.failure_policy import UNKNOWN, classify_failure, is_retryable
+
+JOB_STATES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED"})
+_TERMINAL_STATES = frozenset({"COMPLETED", "FAILED"})
+# COMPLETED is reachable from PENDING as well as RUNNING for backward
+# compatibility with direct-completion callers and existing tests; terminal
+# states are immutable through update() and FAILED->PENDING goes only
+# through retry_failed().
+_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "PENDING": frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED"}),
+    "RUNNING": frozenset({"RUNNING", "COMPLETED", "FAILED"}),
+    "COMPLETED": frozenset(),
+    "FAILED": frozenset(),
+}
+
 
 class JobStore:
     def __init__(self, path: str | Path):
@@ -42,6 +57,12 @@ class JobStore:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
             if "attempt_count" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 1")
+            if "failure_category" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN failure_category TEXT")
+            if "started_at" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
+            if "finished_at" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
 
     def create(self, job_id: str, download_url: str, max_active: int) -> None:
         with closing(self._connect()) as conn, conn:
@@ -60,6 +81,9 @@ class JobStore:
         allowed = {"state", "metrics", "failure_reason", "artifact_path"}
         if set(values) - allowed:
             raise ValueError("Unsupported job fields")
+        new_state = values.get("state")
+        if new_state is not None and new_state not in JOB_STATES:
+            raise ValueError(f"Unknown job state: {new_state}")
         fields = []
         params: list[Any] = []
         for key, value in values.items():
@@ -69,11 +93,40 @@ class JobStore:
             else:
                 fields.append(f"{key}=?")
                 params.append(str(value) if key == "artifact_path" and value is not None else value)
+        if new_state == "FAILED":
+            reason = values.get("failure_reason")
+            fields.append("failure_category=?")
+            params.append(classify_failure(str(reason)) if reason is not None else UNKNOWN)
+            fields.append("finished_at=CURRENT_TIMESTAMP")
+        elif new_state == "COMPLETED":
+            fields.append("finished_at=CURRENT_TIMESTAMP")
+            fields.append("failure_category=NULL")
+        elif new_state == "RUNNING":
+            fields.append("started_at=COALESCE(started_at, CURRENT_TIMESTAMP)")
+        if values.get("failure_reason") is None and "failure_reason" in values and new_state != "FAILED":
+            fields.append("failure_category=NULL")
         if not fields:
             return
         fields.append("updated_at=CURRENT_TIMESTAMP")
         params.append(job_id)
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state, artifact_path, failure_reason FROM jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown job: {job_id}")
+            current_state = str(row["state"])
+            if current_state in _TERMINAL_STATES:
+                raise RuntimeError(f"Job {job_id} is already {current_state} and cannot be updated")
+            if new_state is not None and new_state not in _ALLOWED_TRANSITIONS.get(current_state, frozenset()):
+                raise RuntimeError(f"Illegal job state transition {current_state} -> {new_state}")
+            if new_state == "COMPLETED" and not values.get("artifact_path") and not row["artifact_path"]:
+                raise ValueError("A completed job requires an artifact_path")
+            if new_state == "FAILED" and "failure_reason" not in values and row["failure_reason"]:
+                category_index = fields.index("failure_category=?")
+                params[category_index] = classify_failure(str(row["failure_reason"]))
             cursor = conn.execute(f"UPDATE jobs SET {','.join(fields)} WHERE job_id=?", params)
             if cursor.rowcount != 1:
                 raise KeyError(f"Unknown job: {job_id}")
@@ -100,7 +153,8 @@ class JobStore:
                 raise RuntimeError("Studio queue is full; retry later")
             next_attempt = attempt_count + 1
             conn.execute(
-                """UPDATE jobs SET state='PENDING', failure_reason=NULL, attempt_count=?,
+                """UPDATE jobs SET state='PENDING', failure_reason=NULL, failure_category=NULL,
+                   started_at=NULL, finished_at=NULL, attempt_count=?,
                    metrics_json=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=?""",
                 (next_attempt, json.dumps({"progress": 5, "stage": "Retry queued"}), job_id),
             )
@@ -126,6 +180,8 @@ class JobStore:
             "state": row["state"],
             "metrics": json.loads(row["metrics_json"]),
             "failure_reason": row["failure_reason"],
+            "failure_category": row["failure_category"],
+            "failure_retryable": is_retryable(row["failure_category"]),
             "download_url": row["download_url"],
             "attempt_count": int(row["attempt_count"] or 1),
         }
@@ -165,17 +221,21 @@ class JobStore:
                 source = root / job_id / "source.media"
                 if source.is_file() and source.stat().st_size > 0:
                     conn.execute(
-                        """UPDATE jobs SET state='PENDING', failure_reason=NULL,
+                        """UPDATE jobs SET state='PENDING', failure_reason=NULL, failure_category=NULL,
+                           started_at=NULL, finished_at=NULL,
                            metrics_json=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=?""",
                         (json.dumps({"progress": 5, "stage": "Recovering staged source"}), job_id),
                     )
                     resumed.append(job_id)
                 else:
+                    reason = ("Processing was interrupted before the source was fully staged; "
+                              "resubmit the source.")
                     conn.execute(
-                        """UPDATE jobs SET state='FAILED',
-                           failure_reason='Processing was interrupted before the source was fully staged; resubmit the source.',
+                        """UPDATE jobs SET state='FAILED', failure_reason=?, failure_category=?,
+                           finished_at=CURRENT_TIMESTAMP,
                            metrics_json=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=?""",
-                        (json.dumps({"progress": 100, "stage": "Interrupted during source staging"}), job_id),
+                        (reason, classify_failure(reason),
+                         json.dumps({"progress": 100, "stage": "Interrupted during source staging"}), job_id),
                     )
         return resumed
 
@@ -218,13 +278,66 @@ class JobStore:
                 removed += cursor.rowcount
         return removed
 
-    def fail_interrupted(self) -> int:
+    def operational_stats(self) -> dict[str, Any]:
+        """Aggregate operational counters computed from stored job data only."""
+        with closing(self._connect()) as conn:
+            category_rows = conn.execute(
+                "SELECT failure_category, COUNT(*) AS n FROM jobs "
+                "WHERE failure_category IS NOT NULL GROUP BY failure_category"
+            ).fetchall()
+            retry_row = conn.execute(
+                "SELECT COUNT(*) AS retried, COALESCE(SUM(attempt_count - 1), 0) AS extra_attempts "
+                "FROM jobs WHERE attempt_count > 1"
+            ).fetchone()
+            timing_row = conn.execute(
+                """SELECT
+                     AVG((julianday(started_at) - julianday(created_at)) * 86400.0) AS avg_queue_wait,
+                     AVG((julianday(finished_at) - julianday(started_at)) * 86400.0) AS avg_processing,
+                     SUM(CASE WHEN started_at IS NOT NULL THEN 1 ELSE 0 END) AS timed
+                   FROM jobs"""
+            ).fetchone()
+        def _seconds(value: Any) -> float | None:
+            return round(float(value), 3) if value is not None else None
+        return {
+            "failure_categories": {str(r["failure_category"]): int(r["n"]) for r in category_rows},
+            "retried_jobs": int(retry_row["retried"] or 0),
+            "retry_attempts": int(retry_row["extra_attempts"] or 0),
+            "timed_jobs": int(timing_row["timed"] or 0),
+            "avg_queue_wait_seconds": _seconds(timing_row["avg_queue_wait"]),
+            "avg_processing_seconds": _seconds(timing_row["avg_processing"]),
+        }
+
+    def fail_stalled(self, threshold_seconds: int) -> int:
+        """Fail RUNNING jobs with no heartbeat (updated_at) for longer than the threshold.
+
+        Stalled jobs keep their staged source, so the existing bounded manual
+        retry path can resume them; they are never auto-resubmitted here,
+        which prevents duplicate execution if the original worker is alive.
+        """
+        if threshold_seconds < 300:
+            raise ValueError("stalled threshold must be at least 300 seconds")
+        reason = ("Processing stalled with no progress heartbeat; "
+                  "retry this job to resume from the staged source.")
+        modifier = f"-{int(threshold_seconds)} seconds"
         with closing(self._connect()) as conn, conn:
             cursor = conn.execute(
-                """UPDATE jobs SET state='FAILED',
-                   failure_reason='Processing was interrupted by a backend restart; resubmit the source.',
+                """UPDATE jobs SET state='FAILED', failure_reason=?, failure_category=?,
+                   finished_at=CURRENT_TIMESTAMP, metrics_json=?, updated_at=CURRENT_TIMESTAMP
+                   WHERE state='RUNNING' AND updated_at < datetime('now', ?)""",
+                (reason, classify_failure(reason),
+                 json.dumps({"progress": 100, "stage": "Processing stalled"}), modifier),
+            )
+            return cursor.rowcount
+
+    def fail_interrupted(self) -> int:
+        reason = "Processing was interrupted by a backend restart; resubmit the source."
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                """UPDATE jobs SET state='FAILED', failure_reason=?, failure_category=?,
+                   finished_at=CURRENT_TIMESTAMP,
                    metrics_json=?, updated_at=CURRENT_TIMESTAMP
                    WHERE state IN ('PENDING','RUNNING')""",
-                (json.dumps({"progress": 100, "stage": "Interrupted by restart"}),),
+                (reason, classify_failure(reason),
+                 json.dumps({"progress": 100, "stage": "Interrupted by restart"})),
             )
             return cursor.rowcount

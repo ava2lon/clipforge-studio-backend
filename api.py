@@ -250,7 +250,7 @@ def download(job_id: str, x_api_key: str | None = Header(default=None)):
     _authorize(x_api_key)
     _validate_job_id(job_id)
     artifact = job_artifact(job_id)
-    if not artifact or not artifact.is_file():
+    if not artifact or not artifact.is_file() or artifact.stat().st_size == 0:
         raise HTTPException(status_code=409, detail="Job artifact is not ready")
     from fastapi.responses import FileResponse
     return FileResponse(artifact, media_type="application/zip", filename=f"clipforge-{job_id}.zip")
@@ -362,7 +362,7 @@ def download_clip_edit(job_id: str, edit_id: str,
     if not re.fullmatch(r"[a-f0-9]{32}", edit_id):
         raise HTTPException(status_code=400, detail="Invalid edit ID")
     artifact = clip_edit_artifact(job_id, edit_id, WORKDIR)
-    if not artifact:
+    if not artifact or artifact.stat().st_size == 0:
         raise HTTPException(status_code=409, detail="Edited export is not ready")
     return FileResponse(artifact, media_type="video/mp4", filename=f"clipforge-{job_id}-{edit_id[:8]}.mp4",
                         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})

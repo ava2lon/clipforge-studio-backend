@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from renderer.job_store import JobStore
+from renderer.failure_policy import classify_failure, is_retryable
 from renderer.pipeline import PipelineError, _clean_audio, _face_focus_keyframes, _render_with_remotion, analyze_and_extract, probe_media
 from renderer.highlights import SCORE_DISCLAIMER, load_score_weights, normalized_weights, resolve_selection_config, validate_clip_config, validate_score_weights
 from renderer.render_config import ASPECT_DIMENSIONS, build_audio_filters, snap_fps, validate_broll_placements, validate_caption_settings, validate_transition_options
@@ -31,6 +32,10 @@ _MAX_ACTIVE_JOBS = _MAX_WORKERS * 3
 _MAX_DOWNLOAD_BYTES = int(os.getenv("CLIPFORGE_MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
 _RETENTION_SECONDS = max(3600, int(os.getenv("CLIPFORGE_JOB_RETENTION_SECONDS", str(7 * 24 * 60 * 60))))
 _CLEANUP_INTERVAL_SECONDS = max(300, int(os.getenv("CLIPFORGE_CLEANUP_INTERVAL_SECONDS", "3600")))
+_MAX_SOURCE_DURATION_SECONDS = max(0.0, float(os.getenv("CLIPFORGE_MAX_SOURCE_DURATION_SECONDS", "0")))
+_STALLED_JOB_SECONDS = max(300, int(os.getenv("CLIPFORGE_STALLED_JOB_SECONDS", "7200")))
+_MAX_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 _WORKDIR = Path(os.getenv("CLIPFORGE_WORKDIR", "/tmp/clipforge")).resolve()
 _WORKDIR.mkdir(parents=True, exist_ok=True)
 _DB_PATH = Path(os.getenv("CLIPFORGE_DB_PATH", str(_WORKDIR / "clipforge.sqlite3")))
@@ -65,6 +70,13 @@ def runtime_metrics() -> dict[str, Any]:
             "max_active_jobs": _MAX_ACTIVE_JOBS,
             "worker_count": _MAX_WORKERS,
         },
+        "operations": _STORE.operational_stats(),
+        "processing_limits": {
+            "max_source_bytes": _MAX_DOWNLOAD_BYTES,
+            "max_source_duration_seconds": _MAX_SOURCE_DURATION_SECONDS or None,
+            "max_attempts": _MAX_ATTEMPTS,
+            "stalled_job_seconds": _STALLED_JOB_SECONDS,
+        },
         "storage": {
             "total_bytes": disk.total,
             "used_bytes": disk.used,
@@ -90,6 +102,8 @@ def retry_job(job_id: str) -> dict[str, Any]:
     job = _STORE.get(job_id)
     if not job:
         raise KeyError(f"Unknown job: {job_id}")
+    if is_retryable(job.get("failure_category")) is False:
+        raise ValueError("This job failed permanently and cannot be retried; resubmit a corrected source")
     job_dir = (_WORKDIR / job_id).resolve()
     job_dir.relative_to(_WORKDIR)
     source = job_dir / "source.media"
@@ -113,7 +127,7 @@ def retry_job(job_id: str) -> dict[str, Any]:
             raise ValueError("Saved job options are unavailable; resubmit the job") from exc
     with _EDIT_LOCK:
         active_edits = _count_active_edit_renders(_WORKDIR)
-        attempt = _STORE.retry_failed(job_id, max(0, _MAX_ACTIVE_JOBS - active_edits), max_attempts=3)
+        attempt = _STORE.retry_failed(job_id, max(0, _MAX_ACTIVE_JOBS - active_edits), max_attempts=_MAX_ATTEMPTS)
     try:
         _EXECUTOR.submit(_run_job, job_id, None, job_dir, True)
     except Exception as exc:
@@ -355,6 +369,8 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                 raise PipelineError("Reserved source-duration ceiling is invalid")
             if source_duration_seconds > max_source_duration_seconds:
                 raise PipelineError("Source duration exceeds the remaining plan allocation; upgrade your plan or use a shorter source")
+        if _MAX_SOURCE_DURATION_SECONDS > 0 and source_duration_seconds > _MAX_SOURCE_DURATION_SECONDS:
+            raise PipelineError("Source duration exceeds the configured maximum source duration")
         _set(job_id, metrics={"progress": 12, "stage": "Validating media", "source_duration_seconds": source_duration_seconds})
         clips_dir = job_dir / "clips"
         import shutil
@@ -395,9 +411,15 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             for item in results:
                 bundle.write(item["path"], arcname=Path(item["path"]).name)
             bundle.writestr("clipforge_manifest.json", manifest_json)
+        if not archive.is_file() or archive.stat().st_size == 0:
+            raise PipelineError("Generated clip archive is empty or missing")
         _STORE.update(job_id, artifact_path=archive, state="COMPLETED",
                       metrics={"progress": 100, "stage": "Clips ready", "source_duration_seconds": source_duration_seconds})
+        logger.info("job_completed job_id=%s clips=%s source_duration_seconds=%s",
+                    job_id, len(results), source_duration_seconds)
     except Exception as exc:
+        logger.error("job_failed job_id=%s category=%s error=%s",
+                     job_id, classify_failure(str(exc)), str(exc)[:200])
         _set(job_id, state="FAILED", failure_reason=str(exc)[:1000],
              metrics={"progress": 100, "stage": "Processing failed", **({"source_duration_seconds": source_duration_seconds} if source_duration_seconds is not None else {})})
 
@@ -867,8 +889,8 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
             _write_edit_state(state_path, state)
             _STORE.touch(job_id)
         except Exception:
-            logging.exception("Could not persist failed edit state for %s", edit_id)
-        logging.exception("Clip edit render failed for job %s edit %s", job_id, edit_id)
+            logger.exception("Could not persist failed edit state for job_id=%s edit_id=%s", job_id, edit_id)
+        logger.exception("Clip edit render failed job_id=%s edit_id=%s", job_id, edit_id)
 
 
 def clip_edit_artifact(job_id: str, edit_id: str, workdir: Path) -> Path | None:
@@ -937,18 +959,48 @@ def _resume_interrupted_edits() -> None:
                     _write_edit_state(state_path, state)
                     _STORE.touch(job_dir.name)
                 except Exception:
-                    logging.exception("Could not persist failed edit recovery for %s", state_path)
-                logging.warning("Could not resume editor render %s: %s", state_path, exc)
+                    logger.exception("Could not persist failed edit recovery state_path=%s", state_path)
+                logger.warning("Could not resume editor render state_path=%s error=%s", state_path, exc)
+
+
+def _sweep_orphan_workspaces() -> int:
+    """Remove job directories with no DB row (crash during creation) past retention."""
+    removed = 0
+    cutoff = time.time() - _RETENTION_SECONDS
+    try:
+        entries = list(_WORKDIR.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.is_dir() or not _JOB_ID_PATTERN.fullmatch(entry.name):
+            continue
+        if _STORE.get(entry.name) is not None:
+            continue
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _cleanup_expired_jobs() -> None:
     while True:
         try:
+            stalled = _STORE.fail_stalled(_STALLED_JOB_SECONDS)
+            if stalled:
+                logger.warning("Marked %s stalled ClipForge job(s) FAILED for manual retry", stalled)
+            orphans = _sweep_orphan_workspaces()
+            if orphans:
+                logger.info("Removed %s orphaned ClipForge workspace(s)", orphans)
             removed = _STORE.cleanup_expired(_WORKDIR, _RETENTION_SECONDS)
             if removed:
-                logging.info("Expired %s ClipForge job(s) after retention window", removed)
+                logger.info("Expired %s ClipForge job(s) after retention window", removed)
         except Exception:
-            logging.exception("ClipForge job retention cleanup failed")
+            logger.exception("ClipForge job retention cleanup failed")
         time.sleep(_CLEANUP_INTERVAL_SECONDS)
 
 

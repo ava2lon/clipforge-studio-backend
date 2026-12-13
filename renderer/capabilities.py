@@ -47,11 +47,19 @@ def collect_capabilities() -> dict[str, Any]:
         "whisperx": "whisperx",
         "opencv": "cv2",
     }
+    max_source_duration = float(os.getenv("CLIPFORGE_MAX_SOURCE_DURATION_SECONDS", "0") or 0)
     return {
         "ffmpeg": {"available": shutil.which("ffmpeg") is not None, "version": _version("ffmpeg")},
         "ffprobe": {"available": shutil.which("ffprobe") is not None, "version": _version("ffprobe")},
         "auto_editor": {"available": shutil.which("auto-editor") is not None},
         "remotion": {"available": shutil.which("node") is not None and Path("remotion/package.json").exists()},
         "python_modules": {name: importlib.util.find_spec(module) is not None for name, module in modules.items()},
+        "limits": {
+            "max_source_bytes": int(os.getenv("CLIPFORGE_MAX_SOURCE_BYTES", str(500 * 1024 * 1024))),
+            "max_source_duration_seconds": max_source_duration or None,
+            "max_workers": max(1, int(os.getenv("CLIPFORGE_MAX_WORKERS", "1"))),
+            "retention_seconds": max(3600, int(os.getenv("CLIPFORGE_JOB_RETENTION_SECONDS", str(7 * 24 * 60 * 60)))),
+            "stalled_job_seconds": max(300, int(os.getenv("CLIPFORGE_STALLED_JOB_SECONDS", "7200"))),
+        },
         "storage": _storage_diagnostics(),
     }

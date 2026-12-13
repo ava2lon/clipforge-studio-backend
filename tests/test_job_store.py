@@ -24,6 +24,8 @@ def test_job_state_and_artifact_survive_store_reinitialization(tmp_path: Path):
         "state": "COMPLETED",
         "metrics": {"progress": 100, "stage": "Clips ready"},
         "failure_reason": None,
+        "failure_category": None,
+        "failure_retryable": None,
         "download_url": "/download/job-1",
         "attempt_count": 1,
     }
@@ -74,9 +76,9 @@ def test_cleanup_removes_expired_terminal_jobs_but_keeps_active_and_recent(tmp_p
         (job_dir / "payload.bin").write_bytes(b"data")
         store.create(job_id, f"/download/{job_id}", max_active=10)
 
-    store.update("expired-complete", state="COMPLETED")
+    store.update("expired-complete", state="COMPLETED", artifact_path=workdir / "expired-complete" / "payload.bin")
     store.update("expired-failed", state="FAILED")
-    store.update("recent", state="COMPLETED")
+    store.update("recent", state="COMPLETED", artifact_path=workdir / "recent" / "payload.bin")
     store.update("active", state="RUNNING")
 
     with closing(store._connect()) as conn, conn:
@@ -107,7 +109,7 @@ def test_counts_by_state_reports_aggregate_job_counts(tmp_path: Path):
     store.create("job-a", "/download/job-a", max_active=5)
     store.create("job-b", "/download/job-b", max_active=5)
     store.create("job-c", "/download/job-c", max_active=5)
-    store.update("job-a", state="COMPLETED")
+    store.update("job-a", state="COMPLETED", artifact_path="job-a.zip")
     store.update("job-b", state="FAILED")
     assert store.counts_by_state() == {"COMPLETED": 1, "FAILED": 1, "PENDING": 1}
 
@@ -119,7 +121,7 @@ def test_touch_refreshes_retention_for_recent_editor_activity(tmp_path: Path):
     job_dir.mkdir(parents=True)
     store = JobStore(database)
     store.create("job-edit", "/download/job-edit", max_active=2)
-    store.update("job-edit", state="COMPLETED")
+    store.update("job-edit", state="COMPLETED", artifact_path=job_dir / "payload.bin")
     with closing(store._connect()) as conn, conn:
         conn.execute(
             "UPDATE jobs SET updated_at=datetime('now', '-8 days') WHERE job_id='job-edit'"
