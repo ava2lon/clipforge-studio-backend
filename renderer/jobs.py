@@ -22,9 +22,14 @@ from typing import Any
 from renderer.job_store import JobStore
 from renderer.failure_policy import classify_failure, is_retryable
 from renderer.export_presets import validate_export_preset_for_edit, validate_render_against_preset
-from renderer.pipeline import PipelineError, _clean_audio, _face_focus_keyframes, _render_with_remotion, analyze_and_extract, probe_media
+from renderer.pipeline import PipelineError, _clean_audio, _face_focus_keyframes, _mix_background_music, _render_with_remotion, _trim_with_pause_cuts, analyze_and_extract, probe_media
 from renderer.highlights import SCORE_DISCLAIMER, load_score_weights, normalized_weights, resolve_selection_config, validate_clip_config, validate_score_weights
 from renderer.intelligence import AUDIENCES
+from renderer.production import (
+    callout_windows, compute_pause_cuts, remap_captions, remap_keyframes, remap_placements,
+    suggest_broll_with_reasons, suggest_callout_text, validate_production_settings,
+    zoom_segments_for_captions,
+)
 from renderer.render_config import ASPECT_DIMENSIONS, build_audio_filters, snap_fps, validate_broll_placements, validate_caption_settings, validate_transition_options
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer.ingestion import download_direct_mp4, download_social_video, ensure_supported_ingestion_source
@@ -267,7 +272,10 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                 "quota_managed": bool(quota_managed),
                 "client_job_id": job_id if client_job_id else None,
                 "broll_assets": [
-                    {"filename": f"asset-{index:02d}.mp4", "keywords": asset.get("keywords", [])}
+                    {"filename": f"asset-{index:02d}.mp4", "keywords": asset.get("keywords", []),
+                     "topics": asset.get("topics", []),
+                     "source": str(asset.get("source") or "user-upload")[:80],
+                     "license": (str(asset["license"])[:120] if isinstance(asset.get("license"), str) and asset.get("license").strip() else None)}
                     for index, asset in enumerate(broll_assets or [], 1)
                 ],
                 "target_duration_seconds": target_duration_seconds,
@@ -459,6 +467,9 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                 if not any(stream.get("codec_type") == "video" for stream in asset_media.get("streams", [])):
                     raise PipelineError("B-roll assets must contain a video stream")
                 staged_broll.append({"path": str(target), "keywords": asset.get("keywords", []),
+                                     "topics": asset.get("topics", []),
+                                     "source": asset.get("source") or "user-upload",
+                                     "license": asset.get("license"),
                                      "duration": float(asset_media.get("format", {}).get("duration", 0))})
         media = probe_media(source)
         probed_duration_seconds = float(media.get("format", {}).get("duration", 0))
@@ -602,6 +613,229 @@ def _stage_brand_logo(signed_url: str, output: Path) -> None:
         raise ValueError("Brand logo image could not be decoded safely") from exc
 
 
+_MUSIC_SUFFIXES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+                   ".wav": "audio/wav", ".ogg": "audio/ogg"}
+_MAX_MUSIC_BYTES = 25 * 1024 * 1024
+
+
+def _stage_music(signed_url: str, output: Path) -> Path:
+    """Fetch a short-lived private audio URL into the edit dir; never persist the URL."""
+    if not is_allowed_supabase_storage_url(signed_url):
+        raise ValueError("Background music URL is not an allowed private Storage signed URL")
+    parsed_suffix = Path(urllib.request.urlparse(signed_url).path).suffix.lower()
+    if parsed_suffix not in _MUSIC_SUFFIXES:
+        raise ValueError("Background music must be MP3, M4A, AAC, WAV, or OGG")
+    request = urllib.request.Request(
+        signed_url, headers={"Accept": "audio/*,application/octet-stream", "User-Agent": "ClipForge-Studio/1.0"})
+    try:
+        opener = urllib.request.build_opener(_RejectRedirects())
+        with opener.open(request, timeout=30) as response:
+            if response.getcode() != 200:
+                raise ValueError("Background music retrieval failed")
+            declared = response.headers.get("Content-Length")
+            if declared and int(declared) > _MAX_MUSIC_BYTES:
+                raise ValueError("Background music exceeds the 25 MB limit")
+            payload = response.read(_MAX_MUSIC_BYTES + 1)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Could not retrieve the background music file") from exc
+    if not payload or len(payload) > _MAX_MUSIC_BYTES:
+        raise ValueError("Background music must be between 1 byte and 25 MB")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staged = output.with_suffix(parsed_suffix)
+    staged.write_bytes(payload)
+    try:
+        media = probe_media(staged)
+    except Exception as exc:
+        staged.unlink(missing_ok=True)
+        raise ValueError("Background music file could not be validated as media") from exc
+    if not any(stream.get("codec_type") == "audio" for stream in media.get("streams", [])):
+        staged.unlink(missing_ok=True)
+        raise ValueError("Background music file has no audio stream")
+    return staged
+
+
+def _sanitize_generated_image(data: bytes) -> bytes:
+    """Decode provider image bytes and re-encode as PNG; reject anything else."""
+    if not data or len(data) > 10 * 1024 * 1024:
+        raise ValueError("Generated image is empty or exceeds 10 MB")
+    try:
+        from PIL import Image
+        with Image.open(BytesIO(data)) as image:
+            if image.format not in {"PNG", "JPEG", "WEBP"}:
+                raise ValueError("Generated image must be PNG, JPEG, or WebP")
+            width, height = image.size
+            if width < 1 or height < 1 or width > 4096 or height > 4096 or width * height > 16_777_216:
+                raise ValueError("Generated image dimensions are out of range")
+            image.load()
+            buffer = BytesIO()
+            image.convert("RGB").save(buffer, format="PNG", optimize=True)
+            return buffer.getvalue()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Generated image could not be decoded safely") from exc
+
+
+def _generated_dir(job_dir: Path) -> Path:
+    directory = job_dir / "generated"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _generated_visual_records(job_id: str, job_dir: Path) -> list[dict[str, Any]]:
+    directory = job_dir / "generated"
+    if not directory.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for sidecar in sorted(directory.glob("visual-*.json")):
+        try:
+            record = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and isinstance(record.get("visual_index"), int):
+            records.append(record)
+    return sorted(records, key=lambda r: r["visual_index"])
+
+
+def _generated_visual_file(job_id: str, job_dir: Path, visual_index: int) -> Path:
+    for suffix in (".png", ".jpg", ".jpeg", ".webp"):
+        candidate = (job_dir / "generated" / f"visual-{visual_index:02d}{suffix}").resolve()
+        candidate.relative_to(job_dir.resolve())
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError("Generated visual is unavailable")
+
+
+def _load_manifest_clip(job_id: str, filename: str, workdir: Path) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id or "") or not re.fullmatch(r"clip-[0-9]{2}\.mp4", filename or ""):
+        raise ValueError("Invalid clip reference")
+    job_dir = (workdir / job_id).resolve()
+    job_dir.relative_to(Path(workdir).resolve())
+    manifest_path = job_dir / "clipforge_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError("Clip manifest is unavailable")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    clip = next((item for item in manifest.get("clips", []) if item.get("name") == filename), None)
+    if clip is None:
+        raise FileNotFoundError("Clip is not part of this job")
+    return job_dir, manifest, clip
+
+
+def suggest_production(job_id: str, filename: str) -> dict[str, Any]:
+    """Contextual B-roll + pause-cut suggestions for a completed clip."""
+    job_dir, manifest, clip = _load_manifest_clip(job_id, filename, _WORKDIR)
+    assets: list[dict[str, Any]] = []
+    options_path = job_dir / "clipforge-options.json"
+    if options_path.is_file():
+        try:
+            options = json.loads(options_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            options = {}
+        for index, asset in enumerate(options.get("broll_assets", [])):
+            asset_path = job_dir / "broll" / str(asset.get("filename") or f"asset-{index + 1:02d}.mp4")
+            assets.append({
+                "asset_index": index,
+                "keywords": asset.get("keywords", []),
+                "topics": asset.get("topics", []),
+                "source": asset.get("source") or "user-upload",
+                "license": asset.get("license"),
+                "duration": _broll_asset_duration(asset_path) or 0.0,
+            })
+    captions = clip.get("captions") or []
+    topics = ((clip.get("intelligence") or {}).get("topics") or [])
+    result = suggest_broll_with_reasons(
+        captions, assets, topics=topics, duration=float(clip.get("duration", 0) or 0))
+    pause_cuts = compute_pause_cuts(captions, 0.0, float(clip.get("duration", 0) or 0))
+    return {
+        "job_id": job_id,
+        "filename": filename,
+        "topics": topics,
+        "suggestions": result["suggestions"],
+        "skipped": result["skipped"],
+        "pause_cuts": pause_cuts,
+        "pause_seconds_removable": round(sum(c["removed_seconds"] for c in pause_cuts), 3),
+        "callout_text_suggestion": suggest_callout_text(
+            clip.get("intelligence"), clip.get("generated_metadata")),
+    }
+
+
+def generate_visual(job_id: str, filename: str, *, prompt: str | None = None,
+                    moment_seconds: float | None = None, style: str | None = None) -> dict[str, Any]:
+    """Generate one supporting visual for a clip moment (env-gated provider)."""
+    from renderer.orchestration import Orchestrator
+    job_dir, _manifest, clip = _load_manifest_clip(job_id, filename, _WORKDIR)
+    orchestrator = Orchestrator(cache_dir=job_dir / "clips" / "ai-cache")
+    if not orchestrator.image_configured:
+        raise RuntimeError("AI image generation is not configured on this deployment")
+    try:
+        max_per_job = max(0, int(os.getenv("CLIPFORGE_GENERATED_VISUALS_MAX_PER_JOB", "3")))
+    except ValueError:
+        max_per_job = 3
+    records = _generated_visual_records(job_id, job_dir)
+    if len(records) >= max_per_job:
+        raise ValueError(f"Generated visual limit reached for this job ({max_per_job} per job)")
+    captions = clip.get("captions") or []
+    moment = float(moment_seconds) if moment_seconds is not None else 0.0
+    context = ""
+    for caption in captions:
+        if float(caption.get("start", 0)) <= moment < float(caption.get("end", 0)):
+            context = str(caption.get("text", ""))
+            break
+    if not context and captions:
+        context = str(captions[0].get("text", ""))
+    if not context:
+        context = str(clip.get("transcript") or "")[:300]
+    style_text = " ".join(str(style).split())[:120] if style else ""
+    user_prompt = " ".join(str(prompt).split())[:1000] if prompt else ""
+    full_prompt = user_prompt or f"Supporting visual for a video moment discussing: {context[:300]}"
+    if style_text:
+        full_prompt = f"{full_prompt} Style: {style_text}"
+    image_bytes, meta = orchestrator.generate_image(full_prompt)
+    sanitized = _sanitize_generated_image(image_bytes)
+    visual_index = (max((r["visual_index"] for r in records), default=-1) + 1)
+    directory = _generated_dir(job_dir)
+    target = directory / f"visual-{visual_index:02d}.png"
+    target.write_bytes(sanitized)
+    record = {
+        "visual_index": visual_index,
+        "filename": target.name,
+        "job_id": job_id,
+        "clip_name": filename,
+        "moment_seconds": round(moment, 3),
+        "prompt": full_prompt,
+        "style": style_text or None,
+        "context_excerpt": " ".join(context.split())[:300],
+        "provider": meta.get("provider"),
+        "model": meta.get("model"),
+        "cost_usd": meta.get("cost_usd"),
+        "source": "ai-generated",
+        "license": "AI-generated via the configured provider; verify provider terms before commercial use",
+        "created_at": time.time(),
+    }
+    (directory / f"visual-{visual_index:02d}.json").write_text(
+        json.dumps(record, indent=2), encoding="utf-8")
+    return {"visual_index": visual_index, "filename": target.name, "metadata": record,
+            "model_usage": orchestrator.ledger_summary()}
+
+
+def list_generated_visuals(job_id: str) -> list[dict[str, Any]]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id or ""):
+        raise ValueError("Invalid job ID")
+    job_dir = (_WORKDIR / job_id).resolve()
+    job_dir.relative_to(_WORKDIR)
+    return _generated_visual_records(job_id, job_dir)
+
+
+def generated_visual_file(job_id: str, visual_index: int) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id or "") or not isinstance(visual_index, int) or visual_index < 0:
+        raise ValueError("Invalid generated visual reference")
+    job_dir = (_WORKDIR / job_id).resolve()
+    job_dir.relative_to(_WORKDIR)
+    return _generated_visual_file(job_id, job_dir, visual_index)
+
+
 def _broll_asset_duration(path: Path) -> float | None:
     """Probed B-roll asset duration, or None when probing is unavailable."""
     try:
@@ -651,6 +885,48 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
         if start < 0 or end <= start or end > duration:
             raise ValueError("Caption timestamps must fall within the original clip")
     settings["captions"] = sorted(captions, key=lambda item: (float(item["start"]), float(item["end"])))
+    # Phase 7 production settings (preset fills defaults before the legacy
+    # caption/transition/audio validations below read those fields).
+    validate_production_settings(settings, trim_end - trim_start)
+    music_url = settings.pop("music_url", None)
+    if music_url is not None and (not isinstance(music_url, str) or not is_allowed_supabase_storage_url(music_url)):
+        raise ValueError("Background music must use a short-lived signed URL from private ClipForge storage")
+    settings["music_filename"] = None
+    if settings.get("remove_pauses"):
+        cuts = compute_pause_cuts(settings["captions"], trim_start, trim_end)
+        removed = sum(float(c.get("removed_seconds", 0)) for c in cuts)
+        if removed >= (trim_end - trim_start) - 0.25:
+            raise ValueError("Pause removal would leave less than 0.25 seconds of clip content")
+        settings["pause_cuts"] = cuts
+    else:
+        settings.setdefault("pause_cuts", [])
+    if settings.get("generated_placements") is not None:
+        placements_in = settings["generated_placements"]
+        if not isinstance(placements_in, list) or len(placements_in) > 8:
+            raise ValueError("generated_placements must be a list of at most 8 items")
+        normalized: list[dict[str, Any]] = []
+        for item in placements_in:
+            if not isinstance(item, dict):
+                raise ValueError("Each generated placement must be an object")
+            vindex = item.get("visual_index")
+            if isinstance(vindex, bool) or not isinstance(vindex, int) or vindex < 0:
+                raise ValueError("Generated placement visual_index must be a non-negative integer")
+            try:
+                _generated_visual_file(job_id, job_dir, vindex)
+            except FileNotFoundError:
+                raise ValueError(f"Generated visual {vindex} is not available for this job") from None
+            pstart, pend = item.get("start"), item.get("end")
+            if isinstance(pstart, bool) or isinstance(pend, bool) or not isinstance(pstart, (int, float)) or not isinstance(pend, (int, float)):
+                raise ValueError("Generated placement start/end must be numbers")
+            pstart_f, pend_f = float(pstart), float(pend)
+            if pstart_f < 0 or pend_f <= pstart_f or pend_f > (trim_end - trim_start) + 1e-6:
+                raise ValueError("Generated placement must fall inside the trimmed clip")
+            normalized.append({"visual_index": vindex, "start": round(pstart_f, 3), "end": round(pend_f, 3)})
+        normalized.sort(key=lambda x: x["start"])
+        for prev, cur in zip(normalized, normalized[1:]):
+            if cur["start"] < prev["end"]:
+                raise ValueError("Generated placements must not overlap")
+        settings["generated_placements"] = normalized
     logo_url = settings.pop("brand_logo_url", None)
     if logo_url is not None and (not isinstance(logo_url, str) or not is_allowed_brand_logo_url(logo_url)):
         raise ValueError("Brand logo must use a short-lived signed URL from the private ClipForge brand-assets bucket")
@@ -728,6 +1004,13 @@ def create_clip_edit(job_id: str, filename: str, workdir: Path, settings: dict[s
     if logo_url:
         try:
             _stage_brand_logo(logo_url, edits_root / edit_id / "brand-logo.png")
+        except Exception:
+            shutil.rmtree(edits_root / edit_id, ignore_errors=True)
+            raise
+    if music_url:
+        try:
+            staged_music = _stage_music(music_url, edits_root / edit_id / "music")
+            settings["music_filename"] = staged_music.name
         except Exception:
             shutil.rmtree(edits_root / edit_id, ignore_errors=True)
             raise
@@ -856,30 +1139,42 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise PipelineError("FFmpeg is not installed")
-        proc = subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{trim_start:.3f}",
-             "-i", str(source), "-t", f"{duration:.3f}", "-map", "0:v:0", "-map", "0:a:0?",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(trimmed)],
-            capture_output=True, text=True, timeout=900,
-        )
-        if proc.returncode or not trimmed.is_file() or trimmed.stat().st_size == 0:
-            raise PipelineError("FFmpeg trim failed: " + (proc.stderr or proc.stdout)[-1200:])
-        captions = []
+        pause_cuts = list(settings.get("pause_cuts") or [])
+        pause_removed = 0.0
+        trimmed_ok = False
+        if pause_cuts:
+            try:
+                _trim_with_pause_cuts(source, trimmed, trim_start, trim_end, pause_cuts)
+                pause_removed = round(sum(float(c.get("removed_seconds", float(c["end"]) - float(c["start"]))) for c in pause_cuts), 3)
+                trimmed_ok = trimmed.is_file() and trimmed.stat().st_size > 0
+            except PipelineError:
+                trimmed.unlink(missing_ok=True)
+                pause_cuts = []
+        if not trimmed_ok:
+            pause_cuts = []
+            pause_removed = 0.0
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{trim_start:.3f}",
+                 "-i", str(source), "-t", f"{duration:.3f}", "-map", "0:v:0", "-map", "0:a:0?",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                 "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(trimmed)],
+                capture_output=True, text=True, timeout=900,
+            )
+            if proc.returncode or not trimmed.is_file() or trimmed.stat().st_size == 0:
+                raise PipelineError("FFmpeg trim failed: " + (proc.stderr or proc.stdout)[-1200:])
+        duration = round(max(0.25, duration - pause_removed), 3)
+        in_window = []
         for item in settings.get("captions", []):
-            start, end = float(item["start"]), float(item["end"])
-            if end <= trim_start or start >= trim_end:
+            cstart, cend = float(item["start"]), float(item["end"])
+            if cend <= trim_start or cstart >= trim_end:
                 continue
-            captions.append({
-                "start": round(max(0.0, start - trim_start), 3),
-                "end": round(min(trim_end, end) - trim_start, 3),
-                "text": str(item["text"]).strip(),
-            })
-        manifest_focus = []
-        for item in clip.get("focus_keyframes", []):
-            point_time = float(item.get("time", 0))
-            if trim_start <= point_time <= trim_end:
-                manifest_focus.append({**item, "time": round(point_time - trim_start, 3)})
+            in_window.append({"start": max(trim_start, cstart), "end": min(trim_end, cend),
+                              "text": str(item["text"]).strip()})
+        captions = remap_captions(in_window, pause_cuts, trim_start)
+        manifest_focus_original = [
+            item for item in clip.get("focus_keyframes", [])
+            if trim_start <= float(item.get("time", 0)) <= trim_end]
+        manifest_focus = remap_keyframes(manifest_focus_original, pause_cuts, trim_start)
         reframing_mode = settings.get("reframing_mode") or "auto"
         if reframing_mode == "center":
             focus = []
@@ -932,6 +1227,38 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                         "source_start": float(item.get("source_start", 0.0) or 0.0),
                         "volume": float(item.get("volume", 0.0) or 0.0),
                     })
+        generated_count = 0
+        for item in settings.get("generated_placements") or []:
+            try:
+                visual_path = _generated_visual_file(job_id, job_dir, int(item["visual_index"]))
+            except (FileNotFoundError, KeyError, TypeError, ValueError) as exc:
+                raise PipelineError("Generated visual is unavailable") from exc
+            placements.append({
+                "path": str(visual_path),
+                "start": float(item["start"]),
+                "duration": float(item["end"]) - float(item["start"]),
+                "source_start": 0.0,
+                "volume": 0.0,
+                "media_type": "image",
+            })
+            generated_count += 1
+        if pause_cuts:
+            placements = remap_placements(placements, pause_cuts, trim_start)
+        zoom_intensity = float(settings.get("zoom_intensity") or 0.0)
+        zoom_segments = zoom_segments_for_captions(captions, zoom_intensity) if zoom_intensity > 0 else []
+        callouts: list[dict[str, Any]] = []
+        if settings.get("callouts_enabled"):
+            callout_text = settings.get("callout_text") or suggest_callout_text(
+                clip.get("intelligence"), clip.get("generated_metadata"))
+            callouts = callout_windows(callout_text, duration)
+        intro_card = None
+        if settings.get("brand_intro_text") and float(settings.get("brand_intro_seconds_resolved") or 0) > 0:
+            intro_card = {"text": str(settings["brand_intro_text"]),
+                          "durationSeconds": float(settings["brand_intro_seconds_resolved"])}
+        outro_card = None
+        if settings.get("brand_outro_text") and float(settings.get("brand_outro_seconds_resolved") or 0) > 0:
+            outro_card = {"text": str(settings["brand_outro_text"]),
+                          "durationSeconds": float(settings["brand_outro_seconds_resolved"])}
         render_source = trimmed
         cleaned = edit_dir / "cleaned-source.mp4"
         audio_cleanup_status = "disabled"
@@ -949,12 +1276,32 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                 try:
                     render_source = _clean_audio(
                         trimmed, cleaned,
-                        loudness_target=loudness_target, noise_reduction=noise_reduction)
+                        loudness_target=loudness_target, noise_reduction=noise_reduction,
+                        **({"clarity": True} if settings.get("audio_clarity") else {}))
                     audio_cleanup_status = "applied"
                 except PipelineError:
                     cleaned.unlink(missing_ok=True)
                     render_source = trimmed
                     audio_cleanup_status = "fallback_original"
+            music_status = "none"
+            music_mixed = edit_dir / "music-mixed.mp4"
+            if settings.get("music_filename"):
+                music_path = (edit_dir / str(settings["music_filename"])).resolve()
+                music_path.relative_to(edit_dir.resolve())
+                if music_path.is_file():
+                    try:
+                        render_source = _mix_background_music(
+                            render_source, music_mixed, music_path, duration=duration,
+                            music_volume=float(settings.get("music_volume", 0.25)),
+                            ducking=bool(settings.get("music_ducking", True)),
+                            fade_in=float(settings.get("music_fade_in_seconds", 0.5)),
+                            fade_out=float(settings.get("music_fade_out_seconds", 0.5)))
+                        music_status = "applied"
+                    except PipelineError:
+                        music_mixed.unlink(missing_ok=True)
+                        music_status = "fallback_no_music"
+                else:
+                    music_status = "fallback_no_music"
             _render_with_remotion(
                 render_source, output, duration, captions,
                 settings["aspect_ratio"], focus,
@@ -969,10 +1316,15 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
                 settings.get("caption_text_color"),
                 settings.get("caption_background_color"),
                 True,
+                **({"zoom_segments": zoom_segments} if zoom_segments else {}),
+                **({"callouts": callouts} if callouts else {}),
+                **({"intro_card": intro_card} if intro_card else {}),
+                **({"outro_card": outro_card} if outro_card else {}),
             )
         finally:
             trimmed.unlink(missing_ok=True)
             cleaned.unlink(missing_ok=True)
+            (edit_dir / "music-mixed.mp4").unlink(missing_ok=True)
         expected_width, expected_height = ASPECT_DIMENSIONS.get(
             settings.get("aspect_ratio", "9:16"), (1080, 1920))
         state["render"] = {
@@ -984,6 +1336,12 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
             "aspect_ratio": settings.get("aspect_ratio", "9:16"),
             "audio_cleanup": audio_cleanup_status,
             "reframing_mode": reframing_mode,
+            "editing_preset": settings.get("editing_preset"),
+            "pause_seconds_removed": pause_removed,
+            "zoom_segments": len(zoom_segments),
+            "callouts": len(callouts),
+            "music": music_status,
+            "generated_placements": generated_count,
         }
         preset_id = settings.get("export_preset")
         if preset_id:
@@ -1009,7 +1367,7 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
         _write_edit_state(state_path, state)
         _STORE.touch(job_id)
     except Exception as exc:
-        for temporary_name in ("trimmed-source.mp4", "cleaned-source.mp4"):
+        for temporary_name in ("trimmed-source.mp4", "cleaned-source.mp4", "music-mixed.mp4"):
             (state_path.parent / temporary_name).unlink(missing_ok=True)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
