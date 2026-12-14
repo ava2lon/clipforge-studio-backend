@@ -31,9 +31,11 @@ from renderer.agent import (
     AgentError, approve_workflow, cancel_workflow, create_workflow, delete_memory,
     get_memory, get_workflow, list_workflow_templates, list_workflows, pause_workflow,
     regenerate_workflow_clip_metadata, resume_interrupted_workflows, resume_workflow,
-    start_workflow, strategy_recommendations, update_memory,
+    start_workflow, strategy_recommendations, update_memory, analytics_review,
 )
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
+from renderer import predictive as _predictive
+from renderer.predictive import PredictiveError
 
 APP_VERSION = "0.2.0"
 _JOB_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
@@ -273,6 +275,52 @@ class AgentStrategyRequest(BaseModel):
     records: list[PerformanceRecordRequest] = Field(default_factory=list, max_length=5000)
 
 
+class AnalyticsBatchRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    records: list[dict[str, Any]] = Field(..., min_length=1, max_length=500)
+
+
+class AnalyticsPredictRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    platform: str = Field(..., max_length=20)
+    duration_seconds: float | None = Field(default=None, ge=0)
+    topics: list[str] = Field(default_factory=list, max_length=20)
+    publish_hour_local: int | None = Field(default=None, ge=0, le=23)
+    editing_preset: str | None = Field(default=None, max_length=40)
+    expected_views: float | None = Field(default=None, ge=0)
+
+
+class AnalyticsOwnerRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+
+
+class ExperimentCreateRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    name: str = Field(..., min_length=1, max_length=120)
+    hypothesis: str = Field(..., min_length=1, max_length=500)
+    metric: str = Field(..., max_length=40)
+    platform: str = Field(..., max_length=20)
+    variants: list[str] = Field(..., min_length=2, max_length=2)
+    min_sample_per_variant: int = Field(default=30, ge=5, le=10000)
+    window_id: str | None = Field(default=None, max_length=120)
+
+
+class ObservationRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    variant: str = Field(..., max_length=40)
+    value: float
+    observation_id: str | None = Field(default=None, max_length=120)
+    platform: str | None = Field(default=None, max_length=20)
+    window_id: str | None = Field(default=None, max_length=120)
+    source: str | None = Field(default=None, max_length=120)
+
+
+class AnalyticsReviewRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    worker_job_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    records: list[PerformanceRecordRequest] = Field(default_factory=list, max_length=5000)
+
+
 def _authorize(x_api_key: str | None) -> None:
     expected = os.getenv("AVA2LON_STUDIO_API_KEY", "")
     if not expected:
@@ -327,6 +375,15 @@ def capabilities() -> dict[str, Any]:
     body["ai"] = Orchestrator().providers_status()
     body["audiences"] = list(AUDIENCES)
     body["agent_templates"] = list_workflow_templates()
+    body["predictive_analytics"] = {
+        "model": "baseline_platform_distribution_v1",
+        "platforms": sorted(_predictive.PLATFORMS),
+        "metric_definitions": _predictive.METRIC_DEFINITIONS,
+        "canonical_metrics": _predictive.CANONICAL_METRICS,
+        "minimum_samples_default": _predictive.DEFAULT_MIN_SAMPLES,
+        "experiments": "Welch two-sample t-test (normal approximation), minimum-sample gated",
+        "optimization_profiles": "draft until explicitly applied; versioned with rollback",
+    }
     return body
 
 
@@ -335,7 +392,7 @@ def _agent_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, PermissionError):
         return HTTPException(status_code=403, detail=str(exc))
-    if isinstance(exc, AgentError):
+    if isinstance(exc, (AgentError, PredictiveError)):
         return HTTPException(status_code=422, detail=str(exc))
     return HTTPException(status_code=500, detail="Agent operation failed")
 
@@ -482,6 +539,120 @@ def agent_strategy(request: AgentStrategyRequest,
             records=[record.model_dump() for record in request.records])
     except (AgentError, FileNotFoundError) as exc:
         raise _agent_error(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: predictive analytics, experiments, optimization profiles
+# ---------------------------------------------------------------------------
+
+def _analytics_call(fn):
+    try:
+        return fn()
+    except (PredictiveError, FileNotFoundError, PermissionError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/analytics/records", status_code=201)
+def agent_ingest_analytics_records(request: AnalyticsBatchRequest,
+                                   x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.ingest_records(WORKDIR, request.owner_user_id, request.records))
+
+
+@app.get("/agent/analytics/records")
+def agent_list_analytics_records(owner_user_id: str, platform: str | None = None,
+                                 limit: int = 100, offset: int = 0,
+                                 x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.list_records(WORKDIR, owner_user_id, platform, limit, offset))
+
+
+@app.post("/agent/analytics/predict")
+def agent_analytics_predict(request: AnalyticsPredictRequest,
+                            x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    features = request.model_dump(exclude={"owner_user_id"})
+    return _analytics_call(lambda: _predictive.predict(WORKDIR, request.owner_user_id, features))
+
+
+@app.post("/agent/analytics/insights")
+def agent_analytics_insights(request: AnalyticsOwnerRequest,
+                             x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.content_intelligence(WORKDIR, request.owner_user_id))
+
+
+@app.post("/agent/analytics/experiments", status_code=201)
+def agent_create_experiment(request: ExperimentCreateRequest,
+                            x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.create_experiment(
+        WORKDIR, request.owner_user_id, request.model_dump(exclude={"owner_user_id"})))
+
+
+@app.get("/agent/analytics/experiments/{experiment_id}")
+def agent_get_experiment(experiment_id: str, owner_user_id: str,
+                         x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if not _JOB_ID_PATTERN.fullmatch(experiment_id):
+        raise HTTPException(status_code=400, detail="Invalid experiment ID")
+    return _analytics_call(lambda: _predictive.get_experiment(WORKDIR, owner_user_id, experiment_id))
+
+
+@app.post("/agent/analytics/experiments/{experiment_id}/observations", status_code=201)
+def agent_add_observation(experiment_id: str, request: ObservationRequest,
+                          x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if not _JOB_ID_PATTERN.fullmatch(experiment_id):
+        raise HTTPException(status_code=400, detail="Invalid experiment ID")
+    return _analytics_call(lambda: _predictive.add_observation(
+        WORKDIR, request.owner_user_id, experiment_id, request.model_dump(exclude={"owner_user_id"})))
+
+
+@app.post("/agent/analytics/experiments/{experiment_id}/evaluate")
+def agent_evaluate_experiment(experiment_id: str, request: AnalyticsOwnerRequest,
+                              x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if not _JOB_ID_PATTERN.fullmatch(experiment_id):
+        raise HTTPException(status_code=400, detail="Invalid experiment ID")
+    return _analytics_call(lambda: _predictive.evaluate_experiment(WORKDIR, request.owner_user_id, experiment_id))
+
+
+@app.get("/agent/analytics/profiles")
+def agent_list_profiles(owner_user_id: str,
+                        x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.list_profiles(WORKDIR, owner_user_id))
+
+
+@app.post("/agent/analytics/profiles/propose", status_code=201)
+def agent_propose_profile(request: AnalyticsOwnerRequest,
+                          x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.propose_profile(WORKDIR, request.owner_user_id))
+
+
+@app.post("/agent/analytics/profiles/{version}/apply")
+def agent_apply_profile(version: int, request: AnalyticsOwnerRequest,
+                        x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.apply_profile(WORKDIR, request.owner_user_id, version))
+
+
+@app.post("/agent/analytics/profiles/rollback")
+def agent_rollback_profile(request: AnalyticsOwnerRequest,
+                           x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: _predictive.rollback_profile(WORKDIR, request.owner_user_id))
+
+
+@app.post("/agent/analytics-review")
+def agent_analytics_review(request: AnalyticsReviewRequest,
+                           x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return _analytics_call(lambda: analytics_review(
+        request.owner_user_id, WORKDIR, worker_job_id=request.worker_job_id,
+        records=[record.model_dump() for record in request.records]))
 
 
 @app.post("/feedback/evaluate")
