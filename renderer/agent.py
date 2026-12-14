@@ -28,6 +28,7 @@ from renderer import jobs as _jobs
 from renderer.export_presets import list_export_presets, validate_export_preset_for_edit
 from renderer.feedback import evaluate_feedback
 from renderer.production import EDITING_PRESETS
+from renderer import predictive as _predictive
 
 APPROVAL_POLICIES = {"manual", "pre_render", "pre_publish", "auto_publish_explicit"}
 PROVIDERS = {"tiktok", "youtube", "instagram", "facebook"}
@@ -254,6 +255,8 @@ def validate_workflow_config(raw: Any) -> dict[str, Any]:
     for key in ("generate_metadata", "render", "prepare_publish"):
         if key in raw and not isinstance(raw[key], bool):
             raise AgentError(f"config.{key} must be true or false")
+    if "use_optimization_profile" in raw and not isinstance(raw["use_optimization_profile"], bool):
+        raise AgentError("config.use_optimization_profile must be true or false")
     if "publish_authorized" in raw and not isinstance(raw["publish_authorized"], bool):
         raise AgentError("config.publish_authorized must be true or false")
     return {
@@ -274,6 +277,7 @@ def validate_workflow_config(raw: Any) -> dict[str, Any]:
         "generate_metadata": bool(raw.get("generate_metadata", True)),
         "render": bool(raw.get("render", True)),
         "prepare_publish": bool(raw.get("prepare_publish", publish is not None)),
+        "use_optimization_profile": bool(raw.get("use_optimization_profile", False)),
         "publish": publish,
         "budget": {
             "max_metadata_calls": _budget("max_metadata_calls", target_count),
@@ -646,7 +650,39 @@ def tool_select_clips(workflow: dict[str, Any], workdir: Path) -> str:
             return True
     matched = [c for c in clips if _matches(c)]
     pool = matched if matched else clips
-    pool.sort(key=lambda c: (-float(c.get("score") or 0), c["name"]))
+    # Approved optimization profile (Phase 9): only when this workflow
+    # explicitly enables it, and only an *active* (human-applied) version.
+    # Adjustments are bounded ordering boosts recorded in history; the
+    # stored Phase 1 score is never modified.
+    profile_note = ""
+    if workflow["config"].get("use_optimization_profile"):
+        try:
+            profile = _predictive.get_active_profile(workdir, workflow["owner_user_id"])
+        except Exception:
+            profile = None
+        if profile:
+            adjustments = profile.get("adjustments") or {}
+            topic_boosts = adjustments.get("topic_boosts") or {}
+            preferred_buckets = set(adjustments.get("preferred_duration_buckets") or [])
+
+            def _adjustment(clip: dict[str, Any]) -> float:
+                boost = 0.0
+                topics = [str(t).lower() for t in ((clip.get("intelligence") or {}).get("topics") or [])]
+                for topic in topics:
+                    boost += float(topic_boosts.get(topic, 0) or 0) * 10.0
+                bucket = _predictive.duration_bucket(float(clip.get("duration") or 0) or None)
+                if bucket in preferred_buckets:
+                    boost += 1.0
+                return min(5.0, boost)
+
+            pool.sort(key=lambda c: (-(float(c.get("score") or 0) + _adjustment(c)), c["name"]))
+            profile_note = f" with approved optimization profile v{profile.get('version')} ordering"
+            _history(workflow, "optimization_profile_applied", profile_note.strip())
+        else:
+            profile_note = " (optimization profile requested but none active)"
+            pool.sort(key=lambda c: (-float(c.get("score") or 0), c["name"]))
+    else:
+        pool.sort(key=lambda c: (-float(c.get("score") or 0), c["name"]))
     selected = pool[: workflow["config"]["target_count"]]
     workflow["clips"] = [{
         "filename": c["name"],
@@ -659,7 +695,7 @@ def tool_select_clips(workflow: dict[str, Any], workdir: Path) -> str:
         "publish_approved": False,
     } for c in selected]
     note = "prompt-matched" if terms and matched else "top-scored"
-    return f"Selected {len(selected)} {note} clip(s): {', '.join(c['filename'] for c in workflow['clips'])}"
+    return f"Selected {len(selected)} {note}{profile_note} clip(s): {', '.join(c['filename'] for c in workflow['clips'])}"
 
 
 def tool_generate_metadata(workflow: dict[str, Any], workdir: Path) -> str:
@@ -1036,6 +1072,71 @@ def strategy_recommendations(owner: str, worker_job_id: str, workdir: Path,
         "measured_feedback": feedback,
         "note": "Recommendations are planning suggestions derived from project data; measured_feedback contains only verified records supplied by the caller, with immature/incomplete records counted as skipped, never as zero.",
     }
+
+
+def analytics_review(owner: str, workdir: Path, worker_job_id: str | None = None,
+                     records: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Phase 9 agent report: verified facts, predictions, and recommendations
+    kept in separate sections. Applying any proposed profile still requires
+    the explicit profile endpoints (human approval); this never mutates
+    scoring weights, schedules, or publications."""
+    owner = _validate_owner(owner)
+    workdir = Path(workdir)
+    intelligence = _predictive.content_intelligence(workdir, owner)
+    facts: dict[str, Any] = {
+        "records_stored": intelligence["totals"]["records_stored"],
+        "usable_records": intelligence["totals"]["usable_records"],
+        "by_platform": intelligence["by_platform"],
+        "by_topic": intelligence["by_topic"],
+        "by_duration_bucket": intelligence["by_duration_bucket"],
+        "fatigue_signals": intelligence["fatigue_signals"],
+        "findings": intelligence["findings"],
+        "limitations": intelligence["limitations"],
+    }
+    predictions: list[dict[str, Any]] = []
+    for platform in sorted(intelligence["by_platform"]):
+        predictions.append(_predictive.predict(
+            workdir, owner, {"platform": platform, "duration_seconds": 30}))
+    recommendations: list[dict[str, str]] = []
+    best = intelligence["publishing"]["best_windows_local"]
+    if best:
+        hours = ", ".join(str(w["hour_local"]) for w in best)
+        recommendations.append({
+            "kind": "publishing_windows",
+            "recommendation": f"Historical medians favor local publish hours {hours} (see evidence counts in facts).",
+            "basis": "Median engagement rate per publish hour from synced verified records; small samples are labelled in limitations.",
+        })
+    frequency = intelligence["publishing"]["frequency"]
+    if frequency.get("posts_per_week") is not None:
+        recommendations.append({
+            "kind": "posting_frequency",
+            "recommendation": f"Your measured cadence is about {frequency['posts_per_week']} post(s)/week over {frequency['span_days']} days; treat changes as experiments, not certainties.",
+            "basis": "Count of synced published records across the observed span.",
+        })
+    profile_proposal = None
+    try:
+        candidate = _predictive.propose_profile(workdir, owner)
+        profile_proposal = {
+            "version": candidate["version"],
+            "status": candidate["status"],
+            "adjustments": candidate["adjustments"],
+            "note": "Draft only. It takes effect only after explicit application (and only for workflows that enable it).",
+        }
+    except _predictive.PredictiveError as exc:
+        profile_proposal = {"status": "unavailable", "note": str(exc)}
+    report: dict[str, Any] = {
+        "kind": "agent_analytics_review",
+        "owner_user_id": owner,
+        "facts": facts,
+        "predictions": predictions,
+        "recommendations": recommendations,
+        "proposed_optimization_profile": profile_proposal,
+        "note": "Facts are measured provider values. Predictions are baseline estimates with confidence. "
+                "Recommendations are suggestions from observed associations, not causal guarantees.",
+    }
+    if worker_job_id:
+        report["project_strategy"] = strategy_recommendations(owner, worker_job_id, workdir, records=records or [])
+    return report
 
 
 def list_workflow_templates() -> list[dict[str, Any]]:
