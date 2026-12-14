@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from renderer.workspaces import collaboration_capabilities
+
 
 def _version(binary: str) -> str | None:
     path = shutil.which(binary)
@@ -62,4 +64,5 @@ def collect_capabilities() -> dict[str, Any]:
             "stalled_job_seconds": max(300, int(os.getenv("CLIPFORGE_STALLED_JOB_SECONDS", "7200"))),
         },
         "storage": _storage_diagnostics(),
+        "collaboration": collaboration_capabilities(),
     }
