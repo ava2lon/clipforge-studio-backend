@@ -41,6 +41,7 @@ from renderer import predictive as _predictive
 from renderer.predictive import PredictiveError
 from renderer.developer_platform import developer_capabilities
 from renderer.billing import billing_capabilities
+from renderer.marketplace import marketplace_capabilities
 from renderer.observability import (
     RateLimiter, build_ops_status, enterprise_capabilities, log_event,
     sanitise_correlation_id, set_correlation_id, uptime_seconds, validate_runtime_env,
@@ -433,6 +434,7 @@ def capabilities() -> dict[str, Any]:
     body["enterprise"] = enterprise_capabilities()
     body["developer_platform"] = developer_capabilities()
     body["billing"] = billing_capabilities()
+    body["marketplace"] = marketplace_capabilities()
     body["predictive_analytics"] = {
         "model": "baseline_platform_distribution_v1",
         "platforms": sorted(_predictive.PLATFORMS),
