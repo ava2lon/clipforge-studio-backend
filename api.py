@@ -39,6 +39,7 @@ from renderer.agent import (
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer import predictive as _predictive
 from renderer.predictive import PredictiveError
+from renderer.developer_platform import developer_capabilities
 from renderer.observability import (
     RateLimiter, build_ops_status, enterprise_capabilities, log_event,
     sanitise_correlation_id, set_correlation_id, uptime_seconds, validate_runtime_env,
@@ -429,6 +430,7 @@ def capabilities() -> dict[str, Any]:
     body["audiences"] = list(AUDIENCES)
     body["agent_templates"] = list_workflow_templates()
     body["enterprise"] = enterprise_capabilities()
+    body["developer_platform"] = developer_capabilities()
     body["predictive_analytics"] = {
         "model": "baseline_platform_distribution_v1",
         "platforms": sorted(_predictive.PLATFORMS),
