@@ -236,6 +236,9 @@ def validate_workflow_config(raw: Any) -> dict[str, Any]:
     if editing_preset is not None and editing_preset not in EDITING_PRESETS:
         raise AgentError(f"config.editing_preset must be one of {sorted(EDITING_PRESETS)} or null")
     export_preset = _opt_str(raw.get("export_preset"), "config.export_preset", max_len=40)
+    workspace_id = _opt_str(raw.get("workspace_id"), "config.workspace_id", max_len=36)
+    if workspace_id is not None and not _USER_RE.fullmatch(workspace_id):
+        raise AgentError("config.workspace_id must be a UUID")
     aspect = _opt_enum(raw.get("aspect_ratio"), "config.aspect_ratio", ASPECTS, "9:16")
     if export_preset:
         try:
@@ -267,6 +270,7 @@ def validate_workflow_config(raw: Any) -> dict[str, Any]:
         "tone": _opt_enum(raw.get("tone"), "config.tone", TONES),
         "editing_preset": editing_preset,
         "export_preset": export_preset,
+        "workspace_id": workspace_id,
         "aspect_ratio": aspect,
         "caption_style": _opt_enum(raw.get("caption_style"), "config.caption_style", CAPTION_STYLES),
         "caption_position": _opt_enum(raw.get("caption_position"), "config.caption_position", CAPTION_POSITIONS),
