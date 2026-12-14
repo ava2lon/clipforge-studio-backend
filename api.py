@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hmac
+import time
+from contextlib import asynccontextmanager
 import os
 import re
 import shutil
@@ -8,7 +10,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
@@ -36,12 +39,62 @@ from renderer.agent import (
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 from renderer import predictive as _predictive
 from renderer.predictive import PredictiveError
+from renderer.observability import (
+    RateLimiter, build_ops_status, enterprise_capabilities, log_event,
+    sanitise_correlation_id, set_correlation_id, uptime_seconds, validate_runtime_env,
+)
 
 APP_VERSION = "0.2.0"
 _JOB_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 WORKDIR = Path(os.getenv("CLIPFORGE_WORKDIR", "/tmp/clipforge")).resolve()
 WORKDIR.mkdir(parents=True, exist_ok=True)
-app = FastAPI(title="ClipForge Studio Backend", version=APP_VERSION)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    for problem in validate_runtime_env():
+        log_event("config_warning", detail=problem)
+    yield
+
+
+app = FastAPI(title="ClipForge Studio Backend", version=APP_VERSION, lifespan=_lifespan)
+
+
+_JOB_SUBMIT_LIMITER = RateLimiter(int(os.getenv("CLIPFORGE_JOB_SUBMIT_RATE_PER_MINUTE", "60") or 60))
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+@app.middleware("http")
+async def _observability_middleware(request: Request, call_next):
+    correlation_id = sanitise_correlation_id(request.headers.get("X-Correlation-ID"))
+    set_correlation_id(correlation_id)
+    started = time.perf_counter()
+    if request.method == "POST" and request.url.path in {"/clips", "/agent/workflows"}:
+        client_key = request.client.host if request.client else "unknown"
+        if not _JOB_SUBMIT_LIMITER.allow(client_key):
+            log_event("rate_limited", method=request.method, path=request.url.path)
+            return JSONResponse(
+                {"detail": "Submission rate limit exceeded; retry shortly."},
+                status_code=429,
+                headers={**_SECURITY_HEADERS, "X-Correlation-ID": correlation_id, "Retry-After": "60"},
+            )
+    response = await call_next(request)
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    for key, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    response.headers["X-Correlation-ID"] = correlation_id
+    log_event(
+        "http_request",
+        method=request.method,
+        path=request.url.path,
+        status=response.status_code,
+        duration_ms=elapsed_ms,
+    )
+    return response
+
 
 
 class BrollAssetRequest(BaseModel):
@@ -363,8 +416,8 @@ def root() -> dict[str, str]:
 
 @app.get("/health")
 @app.get("/healthz")
-def health() -> dict[str, str]:
-    return {"status": "ok", "version": APP_VERSION}
+def health() -> dict[str, Any]:
+    return {"status": "ok", "version": APP_VERSION, "uptime_seconds": uptime_seconds()}
 
 
 @app.get("/capabilities")
@@ -375,6 +428,7 @@ def capabilities() -> dict[str, Any]:
     body["ai"] = Orchestrator().providers_status()
     body["audiences"] = list(AUDIENCES)
     body["agent_templates"] = list_workflow_templates()
+    body["enterprise"] = enterprise_capabilities()
     body["predictive_analytics"] = {
         "model": "baseline_platform_distribution_v1",
         "platforms": sorted(_predictive.PLATFORMS),
@@ -385,6 +439,12 @@ def capabilities() -> dict[str, Any]:
         "optimization_profiles": "draft until explicitly applied; versioned with rollback",
     }
     return body
+
+
+@app.get("/ops/status")
+def ops_status(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return build_ops_status(runtime_metrics())
 
 
 def _agent_error(exc: Exception) -> HTTPException:
