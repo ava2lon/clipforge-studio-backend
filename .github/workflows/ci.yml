@@ -43,3 +43,8 @@ jobs:
         run: npx remotion bundle src/index.ts --out-dir=build --log=error
       - name: Run tests
         run: pytest -q
+      - name: Dependency vulnerability scan (reporting)
+        continue-on-error: true
+        run: |
+          python -m pip install -q pip-audit
+          pip-audit -r requirements.txt --format columns || true

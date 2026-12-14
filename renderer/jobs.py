@@ -36,6 +36,7 @@ from renderer.ingestion import download_direct_mp4, download_social_video, ensur
 
 _MAX_WORKERS = max(1, int(os.getenv("CLIPFORGE_MAX_WORKERS", "1")))
 _MAX_ACTIVE_JOBS = _MAX_WORKERS * 3
+_MAX_RENDER_CONCURRENCY = max(1, int(os.getenv("CLIPFORGE_MAX_RENDER_CONCURRENCY", str(_MAX_ACTIVE_JOBS)) or _MAX_ACTIVE_JOBS))
 _MAX_DOWNLOAD_BYTES = int(os.getenv("CLIPFORGE_MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
 _RETENTION_SECONDS = max(3600, int(os.getenv("CLIPFORGE_JOB_RETENTION_SECONDS", str(7 * 24 * 60 * 60))))
 _CLEANUP_INTERVAL_SECONDS = max(300, int(os.getenv("CLIPFORGE_CLEANUP_INTERVAL_SECONDS", "3600")))
@@ -82,6 +83,7 @@ def runtime_metrics() -> dict[str, Any]:
             "max_source_bytes": _MAX_DOWNLOAD_BYTES,
             "max_source_duration_seconds": _MAX_SOURCE_DURATION_SECONDS or None,
             "max_attempts": _MAX_ATTEMPTS,
+            "max_render_concurrency": _MAX_RENDER_CONCURRENCY,
             "stalled_job_seconds": _STALLED_JOB_SECONDS,
         },
         "storage": {
@@ -1079,6 +1081,8 @@ def render_clip_edit(job_id: str, edit_id: str, workdir: Path) -> dict[str, Any]
         if active_edits >= 3:
             raise RuntimeError("This job already has three edits queued or rendering")
         global_active_edits = _count_active_edit_renders(workdir)
+        if global_active_edits >= _MAX_RENDER_CONCURRENCY:
+            raise RuntimeError("Studio render concurrency limit reached; retry when a render finishes")
         if _STORE.count_active() + global_active_edits >= _MAX_ACTIVE_JOBS:
             raise RuntimeError("Studio render queue is full; retry when another job finishes")
         state["state"] = "QUEUED"
