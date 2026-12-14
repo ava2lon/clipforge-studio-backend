@@ -27,6 +27,12 @@ from renderer.render_config import validate_broll_placements
 from renderer.export_presets import list_export_presets, validate_export_preset_for_edit
 from renderer.feedback import DEFAULT_MAX_ADJUSTMENT, DEFAULT_MIN_POSTS_PER_PLATFORM, FeedbackConfig, evaluate_feedback
 from renderer.production import list_editing_presets, validate_editing_preset
+from renderer.agent import (
+    AgentError, approve_workflow, cancel_workflow, create_workflow, delete_memory,
+    get_memory, get_workflow, list_workflow_templates, list_workflows, pause_workflow,
+    regenerate_workflow_clip_metadata, resume_interrupted_workflows, resume_workflow,
+    start_workflow, strategy_recommendations, update_memory,
+)
 from renderer.security import is_allowed_brand_logo_url, is_allowed_supabase_storage_url
 
 APP_VERSION = "0.2.0"
@@ -232,6 +238,41 @@ class FeedbackEvaluateRequest(BaseModel):
     records: list[PerformanceRecordRequest] = Field(default_factory=list, max_length=5000)
 
 
+_UUID = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+
+
+class AgentWorkflowCreateRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID, description="Authenticated Supabase user UUID, supplied by the trusted frontend proxy")
+    name: str = Field(..., min_length=1, max_length=120)
+    config: dict[str, Any] = Field(..., description="Validated agent workflow configuration (source, prompt, target_count, approval_policy, budgets, optional publish preparation)")
+
+
+class AgentOwnerRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+
+
+class AgentApproveRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    approved: list[str] | None = Field(default=None, max_length=50)
+    rejected: list[str] | None = Field(default=None, max_length=50)
+
+
+class AgentRegenerateRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    filename: str = Field(..., pattern=r"^clip-[0-9]{2}\.mp4$")
+
+
+class AgentMemoryUpdateRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    preferences: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentStrategyRequest(BaseModel):
+    owner_user_id: str = Field(..., pattern=_UUID)
+    worker_job_id: str = Field(..., pattern=r"^[a-f0-9]{32}$")
+    records: list[PerformanceRecordRequest] = Field(default_factory=list, max_length=5000)
+
+
 def _authorize(x_api_key: str | None) -> None:
     expected = os.getenv("AVA2LON_STUDIO_API_KEY", "")
     if not expected:
@@ -285,7 +326,162 @@ def capabilities() -> dict[str, Any]:
     body["editing_presets"] = list_editing_presets()
     body["ai"] = Orchestrator().providers_status()
     body["audiences"] = list(AUDIENCES)
+    body["agent_templates"] = list_workflow_templates()
     return body
+
+
+def _agent_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, AgentError):
+        return HTTPException(status_code=422, detail=str(exc))
+    return HTTPException(status_code=500, detail="Agent operation failed")
+
+
+@app.get("/agent/templates")
+def agent_templates(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return {"templates": list_workflow_templates()}
+
+
+@app.post("/agent/workflows", status_code=201)
+def agent_create_workflow(request: AgentWorkflowCreateRequest,
+                          x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Create a content-agent workflow. Ownership is enforced by the
+    authenticated frontend proxy, which supplies owner_user_id server-side."""
+    _authorize(x_api_key)
+    try:
+        return create_workflow(request.owner_user_id, request.name, request.config, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.get("/agent/workflows")
+def agent_list_workflows(owner_user_id: str, x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return {"workflows": list_workflows(owner_user_id, WORKDIR)}
+    except AgentError as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.get("/agent/workflows/{workflow_id}")
+def agent_get_workflow(workflow_id: str, owner_user_id: str,
+                       x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if not _JOB_ID_PATTERN.fullmatch(workflow_id):
+        raise HTTPException(status_code=400, detail="Invalid workflow ID")
+    try:
+        return get_workflow(owner_user_id, workflow_id, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/workflows/{workflow_id}/start")
+def agent_start_workflow(workflow_id: str, request: AgentOwnerRequest,
+                         x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if not _JOB_ID_PATTERN.fullmatch(workflow_id):
+        raise HTTPException(status_code=400, detail="Invalid workflow ID")
+    try:
+        return start_workflow(request.owner_user_id, workflow_id, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/workflows/{workflow_id}/pause")
+def agent_pause_workflow(workflow_id: str, request: AgentOwnerRequest,
+                         x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return pause_workflow(request.owner_user_id, workflow_id, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/workflows/{workflow_id}/resume")
+def agent_resume_workflow(workflow_id: str, request: AgentOwnerRequest,
+                          x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return resume_workflow(request.owner_user_id, workflow_id, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/workflows/{workflow_id}/cancel")
+def agent_cancel_workflow(workflow_id: str, request: AgentOwnerRequest,
+                          x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return cancel_workflow(request.owner_user_id, workflow_id, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/workflows/{workflow_id}/approve")
+def agent_approve_workflow(workflow_id: str, request: AgentApproveRequest,
+                           x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return approve_workflow(request.owner_user_id, workflow_id, WORKDIR,
+                                approved=request.approved, rejected=request.rejected)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/workflows/{workflow_id}/regenerate-clip")
+def agent_regenerate_clip(workflow_id: str, request: AgentRegenerateRequest,
+                          x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return regenerate_workflow_clip_metadata(request.owner_user_id, workflow_id, request.filename, WORKDIR)
+    except (AgentError, PermissionError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.get("/agent/memory/{owner_user_id}")
+def agent_get_memory(owner_user_id: str, x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return get_memory(owner_user_id, WORKDIR)
+    except AgentError as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.put("/agent/memory/{owner_user_id}")
+def agent_update_memory(owner_user_id: str, request: AgentMemoryUpdateRequest,
+                        x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if request.owner_user_id != owner_user_id:
+        raise HTTPException(status_code=422, detail="owner_user_id must match the memory owner")
+    try:
+        return update_memory(owner_user_id, request.preferences, WORKDIR)
+    except AgentError as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.delete("/agent/memory/{owner_user_id}")
+def agent_delete_memory(owner_user_id: str, x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return delete_memory(owner_user_id, WORKDIR)
+    except AgentError as exc:
+        raise _agent_error(exc) from exc
+
+
+@app.post("/agent/strategy")
+def agent_strategy(request: AgentStrategyRequest,
+                   x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    try:
+        return strategy_recommendations(
+            request.owner_user_id, request.worker_job_id, WORKDIR,
+            records=[record.model_dump() for record in request.records])
+    except (AgentError, FileNotFoundError) as exc:
+        raise _agent_error(exc) from exc
 
 
 @app.post("/feedback/evaluate")
@@ -605,3 +801,11 @@ def media_probe(request: ProbeRequest, x_api_key: str | None = Header(default=No
         return {"media": _probe(path)}
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+# Resume agent workflows interrupted by a worker restart (idempotent tools
+# make re-execution safe; RUNNING steps return to pending in the agent).
+try:
+    resume_interrupted_workflows()
+except Exception:
+    pass
