@@ -63,6 +63,10 @@ class JobStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
             if "finished_at" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
+            if "claimed_by" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN claimed_by TEXT")
+            if "lease_expires_at" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT")
 
     def create(self, job_id: str, download_url: str, max_active: int) -> None:
         with closing(self._connect()) as conn, conn:
@@ -159,6 +163,30 @@ class JobStore:
                 (next_attempt, json.dumps({"progress": 5, "stage": "Retry queued"}), job_id),
             )
             return next_attempt
+
+    def claim(self, job_id: str, worker_id: str, lease_seconds: int = 900) -> bool:
+        """Atomically claim a PENDING job for one worker (multi-process use).
+
+        Returns True only for the single caller that transitions the job to
+        RUNNING. Mirrors PostgresJobStore.claim; the in-process executor in
+        renderer/jobs.py does not need it, but the lease makes multi-process
+        workers safe without changing that flow.
+        """
+        modifier = f"+{int(lease_seconds)} seconds"
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                """UPDATE jobs SET state='RUNNING', claimed_by=?, lease_expires_at=datetime('now', ?),
+                   started_at=COALESCE(started_at, CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
+                   WHERE job_id=? AND state='PENDING'""",
+                (worker_id, modifier, job_id),
+            )
+            return cursor.rowcount == 1
+
+    def all_records(self) -> list[dict[str, Any]]:
+        """All rows as dicts (migration validation / operational inspection)."""
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at, job_id").fetchall()
+        return [dict(row) for row in rows]
 
     def touch(self, job_id: str) -> None:
         """Refresh retention age after a user creates or renders an edit."""
