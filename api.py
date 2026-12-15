@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from renderer.capabilities import collect_capabilities
@@ -42,6 +42,11 @@ from renderer.predictive import PredictiveError
 from renderer.developer_platform import developer_capabilities
 from renderer.billing import billing_capabilities
 from renderer.marketplace import marketplace_capabilities
+from renderer.localization import (
+    TtsUnavailable, localization_capabilities, normalize_language_code,
+    synthesize_speech, validate_target_languages, validate_transcription_language,
+)
+from renderer.orchestration import TranslationUnavailable
 from renderer.observability import (
     RateLimiter, build_ops_status, enterprise_capabilities, log_event,
     sanitise_correlation_id, set_correlation_id, uptime_seconds, validate_runtime_env,
@@ -130,6 +135,9 @@ class ClipRequest(BaseModel):
     # Phase 6 additive audience/tone context; omitted values keep legacy behaviour.
     audience: Literal["entrepreneurs", "business_professionals", "students", "creators", "technology", "entertainment"] | None = Field(default=None, description="Optional target audience used only to adjust clip selection order; the Phase 1 score is unchanged")
     tone: Literal["informative", "entertaining", "motivational", "neutral"] | None = Field(default=None, description="Optional tone for generated clip metadata")
+    # Phase 15 additive localization controls; omitted values keep legacy behaviour.
+    transcription_language: str | None = Field(default=None, max_length=40, description="Optional source language code (e.g. en, es, ar) or 'auto' for WhisperX detection")
+    target_languages: list[str] = Field(default_factory=list, max_length=3, description="Optional target languages for pre-generated localized captions (maximum 3)")
 
     @model_validator(mode="after")
     def _validate_selection(self) -> "ClipRequest":
@@ -137,13 +145,15 @@ class ClipRequest(BaseModel):
                              self.target_duration_seconds, self.max_clips)
         if self.score_weights is not None:
             validate_score_weights(self.score_weights)
+        self.transcription_language = validate_transcription_language(self.transcription_language)
+        self.target_languages = validate_target_languages(self.target_languages)
         return self
 
 
 class CaptionEdit(BaseModel):
     start: float = Field(..., ge=0)
     end: float = Field(..., gt=0)
-    text: str = Field(..., min_length=1, max_length=100)
+    text: str = Field(..., min_length=1, max_length=300)
 
 
 class BrollPlacementEdit(BaseModel):
@@ -220,6 +230,11 @@ class ClipEditRequest(BaseModel):
     music_ducking: bool = Field(default=True, description="Duck music under speech via sidechain compression")
     music_fade_in_seconds: float = Field(default=0.5, ge=0.0, le=3.0, description="Music fade-in seconds")
     music_fade_out_seconds: float = Field(default=0.5, ge=0.0, le=3.0, description="Music fade-out seconds")
+    # Phase 15 localization settings; omitted values preserve legacy behaviour.
+    subtitle_language: str | None = Field(default=None, max_length=40, description="Language code of the active subtitle track (e.g. es, ar); stored with the edit")
+    dubbing_enabled: bool = Field(default=False, description="Render dubbed audio from stock TTS voices for the dubbing language; falls back to original audio when unavailable")
+    dubbing_voice: str | None = Field(default=None, max_length=80, description="Optional registry stock voice for the dubbing language")
+    dubbing_language: str | None = Field(default=None, max_length=40, description="Language code for dubbed audio; defaults to subtitle_language")
     generated_placements: list[GeneratedPlacementEdit] | None = Field(
         default=None, max_length=8,
         description="AI-generated visual placements in trimmed-output coordinates")
@@ -252,6 +267,56 @@ class ClipEditRequest(BaseModel):
             for prev, cur in zip(ordered, ordered[1:]):
                 if cur.start < prev.end:
                     raise ValueError("Generated placements must not overlap")
+        if self.subtitle_language is not None:
+            self.subtitle_language = validate_transcription_language(self.subtitle_language)
+        if self.dubbing_language is not None:
+            self.dubbing_language = validate_transcription_language(self.dubbing_language)
+        if self.dubbing_enabled and not (self.dubbing_language or self.subtitle_language):
+            raise ValueError("Dubbing requires dubbing_language or subtitle_language")
+        if self.dubbing_voice is not None:
+            from renderer.localization import resolve_tts_voice
+            resolve_tts_voice(self.dubbing_language or self.subtitle_language or "en", self.dubbing_voice)
+        return self
+
+
+class TranslateRequest(BaseModel):
+    texts: list[str] = Field(..., min_length=1, max_length=200, description="Texts to translate (each at most 2000 characters)")
+    source_language: str = Field(..., max_length=40, description="Source language code/name; 'auto' is treated as unknown and sent to the provider as-is")
+    target_language: str = Field(..., max_length=40, description="Target language code/name")
+    glossary: dict[str, str] | None = Field(default=None, description="Optional brand terminology mapping applied exactly (at most 100 entries)")
+
+    @model_validator(mode="after")
+    def _validate_translate(self) -> "TranslateRequest":
+        if any(len(item) > 2000 for item in self.texts):
+            raise ValueError("Each text must be at most 2000 characters")
+        if self.glossary is not None and len(self.glossary) > 100:
+            raise ValueError("glossary supports at most 100 entries")
+        target = normalize_language_code(self.target_language)
+        if target is None:
+            raise ValueError(f"Unsupported target language: {self.target_language!r}")
+        self.target_language = target
+        if self.source_language.strip().lower() != "auto":
+            source = normalize_language_code(self.source_language)
+            if source is None:
+                raise ValueError(f"Unsupported source language: {self.source_language!r}")
+            self.source_language = source
+        return self
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000, description="Text to synthesize (at most 1000 characters)")
+    language: str = Field(..., max_length=40, description="Language code for the stock voice")
+    voice: str | None = Field(default=None, max_length=80, description="Optional registry stock voice for the language")
+
+    @model_validator(mode="after")
+    def _validate_tts(self) -> "TtsRequest":
+        code = normalize_language_code(self.language)
+        if code is None:
+            raise ValueError(f"Unsupported TTS language: {self.language!r}")
+        self.language = code
+        if self.voice is not None:
+            from renderer.localization import resolve_tts_voice
+            self.voice = resolve_tts_voice(self.language, self.voice)
         return self
 
 
@@ -435,6 +500,7 @@ def capabilities() -> dict[str, Any]:
     body["developer_platform"] = developer_capabilities()
     body["billing"] = billing_capabilities()
     body["marketplace"] = marketplace_capabilities()
+    body["localization"] = localization_capabilities()
     body["predictive_analytics"] = {
         "model": "baseline_platform_distribution_v1",
         "platforms": sorted(_predictive.PLATFORMS),
@@ -776,6 +842,10 @@ def submit_clip(request: ClipRequest, x_api_key: str | None = Header(default=Non
             audience_kwargs["audience"] = request.audience
         if request.tone is not None:
             audience_kwargs["tone"] = request.tone
+        if request.transcription_language is not None:
+            audience_kwargs["transcription_language"] = request.transcription_language
+        if request.target_languages:
+            audience_kwargs["target_languages"] = request.target_languages
         broll_payload: list[dict[str, Any]] = []
         for asset in request.broll_assets:
             entry: dict[str, Any] = {"url": str(asset.url), "keywords": [keyword.strip() for keyword in asset.keywords]}
@@ -795,6 +865,47 @@ def submit_clip(request: ClipRequest, x_api_key: str | None = Header(default=Non
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return {"job_id": job_id, "source_type": source_type, "status_url": f"/status/{job_id}", "download_url": f"/download/{job_id}"}
+
+
+@app.get("/localization/capabilities")
+def localization_route_capabilities(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    return localization_capabilities()
+
+
+@app.post("/localization/translate")
+def localization_translate(request: TranslateRequest,
+                           x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Context-aware translation via the configured LLM provider (503 when unavailable)."""
+    _authorize(x_api_key)
+    if request.source_language == request.target_language:
+        return {"translations": list(request.texts), "source_language": request.source_language,
+                "target_language": request.target_language, "provider": "same-language",
+                "model": None, "cached": False, "same_language": True}
+    orchestrator = Orchestrator()
+    try:
+        result = orchestrator.translate_texts(
+            request.texts, source_language=request.source_language,
+            target_language=request.target_language, glossary=request.glossary)
+    except TranslationUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"translations": result["translations"], "source_language": request.source_language,
+            "target_language": request.target_language, "provider": result["provider"],
+            "model": result["model"], "cached": result["cached"], "same_language": False}
+
+
+@app.post("/localization/tts")
+def localization_tts(request: TtsRequest,
+                     x_api_key: str | None = Header(default=None)) -> Response:
+    """Stock-voice speech synthesis (503 when edge_tts is unavailable)."""
+    _authorize(x_api_key)
+    try:
+        audio = synthesize_speech(request.text, request.language, request.voice)
+    except TtsUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/metadata/regenerate")
