@@ -231,6 +231,9 @@ const CaptionOverlay: React.FC<{
       : backgroundColor,
   };
   const scale = fontScale && fontScale > 0 ? fontScale : 1;
+  // Phase 15: RTL scripts (Arabic/Hebrew ranges) render right-to-left with
+  // no letter-spacing (spacing would break script joining).
+  const rtlGroup = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(activeGroup.map((w) => w.text).join(" "));
 
   return (
     <div style={{
@@ -239,10 +242,10 @@ const CaptionOverlay: React.FC<{
       bottom: isBottom ? Math.round(height * bottomOffset) : undefined,
       transform: position === "center" ? "translateY(-50%)" : undefined,
       display: "flex", justifyContent: "center", flexWrap: "wrap",
-      gap: "0.22em", textAlign: "center",
+      gap: "0.22em", textAlign: "center", direction: rtlGroup ? "rtl" : "ltr", unicodeBidi: "plaintext",
       fontFamily: brandFontFamily + ", sans-serif", fontSize: `calc(clamp(30px, 5.4vw, 68px) * ${scale})`,
       fontWeight: 900, lineHeight: 1.16,
-      letterSpacing: style === "minimal" ? "0.01em" : "-0.025em",
+      letterSpacing: rtlGroup ? "0em" : (style === "minimal" ? "0.01em" : "-0.025em"),
       color: "#fff", textShadow: "0 3px 14px rgba(0,0,0,0.95)",
       background: palette.background, borderRadius: style === "minimal" ? 0 : 16,
       padding: style === "minimal" ? "8px 4px" : "14px 20px",

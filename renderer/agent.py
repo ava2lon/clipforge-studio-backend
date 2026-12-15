@@ -44,6 +44,7 @@ MEMORY_KEYS = {
     "editing_preset", "export_preset", "aspect_ratio", "caption_style", "caption_position",
     "audience", "tone", "approval_policy", "target_count", "publish_provider",
     "publish_preset_id", "publish_timezone", "content_goals", "preferred_topics",
+    "transcription_language", "target_languages", "dubbing",
 }
 _USER_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _WORKER_RE = re.compile(r"^[a-f0-9]{32}$")
@@ -262,6 +263,14 @@ def validate_workflow_config(raw: Any) -> dict[str, Any]:
         raise AgentError("config.use_optimization_profile must be true or false")
     if "publish_authorized" in raw and not isinstance(raw["publish_authorized"], bool):
         raise AgentError("config.publish_authorized must be true or false")
+    if "dubbing" in raw and not isinstance(raw["dubbing"], bool):
+        raise AgentError("config.dubbing must be true or false")
+    from renderer.localization import validate_target_languages as _phase15_targets, validate_transcription_language as _phase15_lang
+    try:
+        transcription_language = _phase15_lang(raw.get("transcription_language"))
+        target_languages = _phase15_targets(raw.get("target_languages"))
+    except ValueError as exc:
+        raise AgentError(str(exc)) from exc
     return {
         "source": normalized_source,
         "prompt": _opt_str(raw.get("prompt"), "config.prompt", max_len=500),
@@ -282,6 +291,9 @@ def validate_workflow_config(raw: Any) -> dict[str, Any]:
         "render": bool(raw.get("render", True)),
         "prepare_publish": bool(raw.get("prepare_publish", publish is not None)),
         "use_optimization_profile": bool(raw.get("use_optimization_profile", False)),
+        "transcription_language": transcription_language,
+        "target_languages": target_languages,
+        "dubbing": bool(raw.get("dubbing", False)),
         "publish": publish,
         "budget": {
             "max_metadata_calls": _budget("max_metadata_calls", target_count),
@@ -339,6 +351,22 @@ def validate_memory_preferences(raw: Any) -> dict[str, Any]:
         elif key == "target_count":
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 10:
                 raise AgentError("target_count must be an integer between 1 and 10")
+            prefs[key] = value
+        elif key == "transcription_language":
+            from renderer.localization import validate_transcription_language as _phase15_lang2
+            try:
+                prefs[key] = _phase15_lang2(value)
+            except ValueError as exc:
+                raise AgentError(str(exc)) from exc
+        elif key == "target_languages":
+            from renderer.localization import validate_target_languages as _phase15_targets2
+            try:
+                prefs[key] = _phase15_targets2(value)
+            except ValueError as exc:
+                raise AgentError(str(exc)) from exc
+        elif key == "dubbing":
+            if not isinstance(value, bool):
+                raise AgentError("dubbing must be true or false")
             prefs[key] = value
         else:  # free-text preference fields
             text = _opt_str(value, key, max_len=500)
@@ -616,7 +644,9 @@ def tool_ingest_analyze(workflow: dict[str, Any], workdir: Path) -> str:
     worker_id = _jobs.create_job(
         source["url"], Path(workdir), clip_prompt=config.get("prompt"),
         aspect_ratio=config["aspect_ratio"], audience=config.get("audience"),
-        tone=config.get("tone"), client_job_id=client_id, quota_managed=True)
+        tone=config.get("tone"), client_job_id=client_id, quota_managed=True,
+        transcription_language=config.get("transcription_language"),
+        target_languages=config.get("target_languages") or [])
     workflow["worker_job_id"] = worker_id
     _poll_job(workdir, worker_id)
     return f"Analyzed media URL into job {worker_id}"
@@ -744,14 +774,26 @@ def _edit_settings(workflow: dict[str, Any], manifest: dict[str, Any], clip: dic
     aspect = config["aspect_ratio"]
     if config.get("export_preset"):
         aspect = validate_export_preset_for_edit(config["export_preset"], aspect)["aspect_ratio"]
+    # Phase 15: when target languages were requested at ingest, prefer the
+    # first localized caption track for the edit settings.
+    subtitle_language = None
+    localized_track = None
+    targets = config.get("target_languages") or []
+    if targets and isinstance(clip.get("localized"), dict):
+        for _lang in targets:
+            _track = clip["localized"].get(_lang)
+            if isinstance(_track, dict) and isinstance(_track.get("captions"), list):
+                subtitle_language = _lang
+                localized_track = _track["captions"]
+                break
     captions = []
-    for item in clip.get("captions") or []:
+    for item in (localized_track if localized_track is not None else clip.get("captions") or []):
         try:
             start, end, text = float(item["start"]), float(item["end"]), str(item.get("text", "")).strip()
         except (KeyError, TypeError, ValueError):
             continue
         if text and end > start:
-            captions.append({"start": round(start, 3), "end": round(end, 3), "text": text[:100]})
+            captions.append({"start": round(start, 3), "end": round(end, 3), "text": text[:300]})
     brand = config["brand"]
     settings: dict[str, Any] = {
         "trim_start": 0.0,
@@ -773,6 +815,12 @@ def _edit_settings(workflow: dict[str, Any], manifest: dict[str, Any], clip: dic
         settings["editing_preset"] = preset_name
     if config.get("export_preset"):
         settings["export_preset"] = config["export_preset"]
+    if subtitle_language:
+        settings["subtitle_language"] = subtitle_language
+    if config.get("dubbing"):
+        settings["dubbing_enabled"] = True
+        if subtitle_language:
+            settings["dubbing_language"] = subtitle_language
     return settings
 
 

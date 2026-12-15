@@ -31,7 +31,12 @@ from renderer.metadata_gen import generate_local_metadata, validate_generated_me
 TASK_METADATA = "metadata"
 TASK_SUMMARY = "summarize"
 TASK_IMAGE = "image_generation"
+TASK_TRANSLATION = "translation"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+class TranslationUnavailable(RuntimeError):
+    """Raised when LLM translation is not configured or returns invalid output."""
 
 
 @dataclass
@@ -107,6 +112,7 @@ class Orchestrator:
                 TASK_METADATA: self._model_for_task(TASK_METADATA) if self.http_configured else "local-extractive",
                 TASK_SUMMARY: self._model_for_task(TASK_SUMMARY) if self.http_configured else "local-extractive",
                 TASK_IMAGE: self._image_model() if self.image_configured else "unavailable (no image provider configured)",
+                TASK_TRANSLATION: self._model_for_task(TASK_TRANSLATION) if self.http_configured else "unavailable (no LLM provider configured)",
             },
             "image_configured": self.image_configured,
             "cache_dir_configured": self.cache_dir is not None,
@@ -236,12 +242,13 @@ class Orchestrator:
                 pass
 
     # -- HTTP provider -----------------------------------------------------
-    def _http_complete_json(self, task: str, prompt_payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-        system = (
-            "You generate short-form clip metadata as strict JSON with keys: "
-            "title, hook, description, hashtags, topics. Titles and hooks must reuse "
-            "words from the transcript; never invent quotations."
-        )
+    def _http_complete_json(self, task: str, prompt_payload: Mapping[str, Any], system: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        if system is None:
+            system = (
+                "You generate short-form clip metadata as strict JSON with keys: "
+                "title, hook, description, hashtags, topics. Titles and hooks must reuse "
+                "words from the transcript; never invent quotations."
+            )
         body = {
             "model": self._model_for_task(task),
             "messages": [
@@ -376,6 +383,99 @@ class Orchestrator:
                 latency_ms=(time.perf_counter() - started) * 1000,
                 fallback_used=fallback_used,
             ))
+        self._cache_put(key, result)
+        return result
+
+    def translate_texts(
+        self,
+        texts: list[str],
+        *,
+        source_language: str,
+        target_language: str,
+        glossary: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Context-aware batched translation via the LLM provider.
+
+        The local extractive provider cannot translate, so when no HTTP
+        provider is configured this raises TranslationUnavailable instead of
+        fabricating word-for-word output. Output length must match input.
+        """
+        started = time.perf_counter()
+        clean_texts = [str(item) for item in texts]
+        key = self.cache_key({
+            "task": TASK_TRANSLATION,
+            "texts_sha256": hashlib.sha256(json.dumps(clean_texts, ensure_ascii=False).encode("utf-8")).hexdigest(),
+            "source_language": source_language,
+            "target_language": target_language,
+            "glossary": dict(glossary or {}),
+            "model": self._model_for_task(TASK_TRANSLATION) if self.http_configured else "unavailable",
+        })
+        cached = self._cache_get(key)
+        if cached is not None:
+            self.ledger.append(ModelCallRecord(
+                task=TASK_TRANSLATION, provider="cache", model=None,
+                latency_ms=(time.perf_counter() - started) * 1000, cache_hit=True,
+            ))
+            return dict(cached)
+        if not self.http_configured:
+            self.ledger.append(ModelCallRecord(
+                task=TASK_TRANSLATION, provider="unavailable", model=None,
+                latency_ms=(time.perf_counter() - started) * 1000,
+                success=False, error="CLIPFORGE_AI_API_KEY is not configured",
+            ))
+            raise TranslationUnavailable("Translation requires a configured LLM provider (CLIPFORGE_AI_API_KEY)")
+        system = (
+            "You are a professional translator for video subtitles. Translate each input "
+            "text from the source language to the target language preserving meaning, tone, "
+            "idioms, humor and speaker intent — never word-for-word when that distorts meaning. "
+            "Apply any glossary terminology exactly. Return strict JSON with a single key "
+            "\"translations\" holding a list of strings in the same order and length as the input."
+        )
+        payload: dict[str, Any] = {
+            "source_language": source_language,
+            "target_language": target_language,
+            "texts": clean_texts,
+        }
+        if glossary:
+            payload["glossary"] = dict(glossary)
+        call_started = time.perf_counter()
+        try:
+            parsed, usage = self._http_complete_json(TASK_TRANSLATION, payload, system=system)
+        except Exception as exc:
+            self.ledger.append(ModelCallRecord(
+                task=TASK_TRANSLATION, provider="http", model=self._model_for_task(TASK_TRANSLATION),
+                latency_ms=(time.perf_counter() - call_started) * 1000,
+                success=False, error=str(exc)[:300],
+            ))
+            raise TranslationUnavailable(f"Translation provider call failed: {exc}") from exc
+        translations = parsed.get("translations") if isinstance(parsed, dict) else None
+        if (not isinstance(translations, list) or len(translations) != len(clean_texts)
+                or any(not isinstance(item, str) or not item.strip() for item in translations)):
+            self.ledger.append(ModelCallRecord(
+                task=TASK_TRANSLATION, provider="http", model=self._model_for_task(TASK_TRANSLATION),
+                latency_ms=(time.perf_counter() - call_started) * 1000,
+                success=False, error="structured output failed length/non-empty validation",
+            ))
+            raise TranslationUnavailable("Translation provider returned malformed output")
+        tokens_in = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        tokens_out = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        pricing = self._price_per_1k()
+        cost = None
+        if pricing is not None and isinstance(tokens_in, int) and isinstance(tokens_out, int):
+            cost = round(tokens_in / 1000 * pricing[0] + tokens_out / 1000 * pricing[1], 6)
+        self.ledger.append(ModelCallRecord(
+            task=TASK_TRANSLATION, provider="http", model=self._model_for_task(TASK_TRANSLATION),
+            latency_ms=(time.perf_counter() - call_started) * 1000,
+            tokens_in=tokens_in if isinstance(tokens_in, int) else None,
+            tokens_out=tokens_out if isinstance(tokens_out, int) else None,
+            cost_usd=cost,
+        ))
+        result = {
+            "translations": list(translations),
+            "provider": "http",
+            "model": self._model_for_task(TASK_TRANSLATION),
+            "cached": False,
+        }
         self._cache_put(key, result)
         return result
 

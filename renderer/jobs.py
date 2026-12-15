@@ -236,7 +236,12 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                max_clips: int | None = None,
                score_weights: dict[str, float] | None = None,
                audience: str | None = None,
-               tone: str | None = None) -> str:
+               tone: str | None = None,
+               transcription_language: str | None = None,
+               target_languages: list[str] | None = None) -> str:
+    from renderer.localization import validate_target_languages, validate_transcription_language
+    transcription_language = validate_transcription_language(transcription_language)
+    target_languages = validate_target_languages(target_languages)
     validate_clip_config(min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips)
     if score_weights is not None:
         validate_score_weights(score_weights)
@@ -287,6 +292,8 @@ def create_job(url: str, workdir: Path, clip_prompt: str | None = None, aspect_r
                 "score_weights": score_weights,
                 "audience": audience,
                 "tone": tone,
+                "transcription_language": transcription_language,
+                "target_languages": target_languages,
             }), encoding="utf-8")
             os.replace(options_tmp, job_dir / "clipforge-options.json")
             with _EDIT_LOCK:
@@ -360,7 +367,9 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
              max_clips: int | None = None,
              score_weights: dict[str, Any] | None = None,
              audience: str | None = None,
-             tone: str | None = None) -> None:
+             tone: str | None = None,
+             transcription_language: str | None = None,
+             target_languages: list[str] | None = None) -> None:
     source_duration_seconds: float | None = None
     try:
         source = job_dir / "source.media"
@@ -375,6 +384,16 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             partial = job_dir / "source.media.part"
             _download(url, partial)
             os.replace(partial, source)
+        if transcription_language is None and target_languages is None:
+            # Phase 15 options may need recovery from the options file even
+            # when every legacy field was supplied directly.
+            try:
+                _opt = json.loads((job_dir / "clipforge-options.json").read_text(encoding="utf-8"))
+                if isinstance(_opt, dict):
+                    transcription_language = _opt.get("transcription_language")
+                    target_languages = _opt.get("target_languages") or []
+            except (OSError, ValueError):
+                pass
         if clip_prompt is None or aspect_ratio is None or caption_style is None or caption_position is None or audio_cleanup is None or transition is None or transition_duration is None or broll_assets is None or max_source_duration_seconds is None or target_duration_seconds is None or min_clip_seconds is None or max_clip_seconds is None or max_clips is None or score_weights is None or audience is None or tone is None:
             options_path = job_dir / "clipforge-options.json"
             if options_path.is_file():
@@ -421,6 +440,10 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                     if tone is None:
                         saved_tone = options.get("tone")
                         tone = saved_tone if saved_tone in _METADATA_TONES else None
+                    if transcription_language is None:
+                        transcription_language = options.get("transcription_language")
+                    if target_languages is None:
+                        target_languages = options.get("target_languages") or []
                 except (OSError, ValueError, TypeError):
                     clip_prompt = None
                     target_duration_seconds = min_clip_seconds = max_clip_seconds = None
@@ -442,6 +465,9 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                 raise ValueError(f"Unsupported audience: {audience}")
             if tone is not None and tone not in _METADATA_TONES:
                 raise ValueError(f"Unsupported tone: {tone}")
+            from renderer.localization import validate_target_languages as _vtl, validate_transcription_language as _vtl2
+            transcription_language = _vtl2(transcription_language)
+            target_languages = _vtl(target_languages)
         except ValueError as exc:
             raise PipelineError(str(exc)) from exc
         broll_assets = broll_assets or []
@@ -498,7 +524,8 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
             broll_assets=staged_broll, score_weights=score_weights,
             target_duration_seconds=target_duration_seconds,
             min_clip_seconds=min_clip_seconds, max_clip_seconds=max_clip_seconds,
-            max_clips=max_clips, audience=audience, tone=tone)
+            max_clips=max_clips, audience=audience, tone=tone,
+            transcription_language=transcription_language, target_languages=target_languages)
         if not results:
             raise PipelineError("No suitable speech-led clips were found in this source")
         _set(job_id, metrics={"progress": 92, "stage": "Packaging clips"})
@@ -524,6 +551,9 @@ def _run_job(job_id: str, url: str | None, job_dir: Path, resume_staged: bool = 
                          "scoring": {"disclaimer": SCORE_DISCLAIMER,
                                      "weights": normalized_weights(load_score_weights(score_weights)),
                                      "clip_config": {**{k: getattr(resolve_selection_config(source_duration_seconds, min_clip_seconds, max_clip_seconds, target_duration_seconds, max_clips), k) for k in ("min_seconds", "max_seconds", "target_seconds", "max_clips")}}},
+                         "source_language": ((ai_intelligence.get("source_language")) if isinstance(ai_intelligence, dict) else None),
+                         "transcription_language": transcription_language,
+                         "target_languages": list(target_languages or []),
                          "caption_style": caption_style, "caption_position": caption_position,
                          "audio_cleanup": "FFmpeg high-pass/low-pass filtering, spectral denoise and loudness normalization" if audio_cleanup else "disabled",
                          "rendering": "Remotion captions and FFmpeg encoding",
@@ -1101,6 +1131,56 @@ def render_clip_edit(job_id: str, edit_id: str, workdir: Path) -> dict[str, Any]
         return state
 
 
+def _apply_dubbed_audio(rendered: Path, captions: list[dict[str, Any]], duration: float,
+                        language: str, voice: str | None, ffmpeg: str, work_dir: Path) -> str:
+    """Phase 15: mux stock-voice TTS per caption segment over the render.
+
+    Raises on any failure so the caller can record ``unavailable`` and keep
+    the original audio. At most 40 segments are synthesized.
+    """
+    from renderer.localization import synthesize_speech
+
+    dub_dir = work_dir / "dubbing"
+    dub_dir.mkdir(parents=True, exist_ok=True)
+    segment_paths: list[Path] = []
+    try:
+        usable = [c for c in captions if str(c.get("text") or "").strip()][:40]
+        if not usable:
+            raise PipelineError("No captions available for dubbing")
+        for index, caption in enumerate(usable, 1):
+            audio = synthesize_speech(str(caption["text"]), language, voice)
+            seg_path = dub_dir / f"seg-{index:02d}.mp3"
+            seg_path.write_bytes(audio)
+            segment_paths.append(seg_path)
+        filters: list[str] = []
+        labels: list[str] = []
+        for index, caption in enumerate(usable, 1):
+            delay_ms = int(max(0.0, float(caption.get("start", 0.0))) * 1000)
+            label = f"d{index}"
+            filters.append(f"[{index}:a]adelay={delay_ms}|{delay_ms},apad,atrim=0:{duration:.3f}[{label}]")
+            labels.append(f"[{label}]")
+        mix = "".join(labels) + f"amix=inputs={len(usable)}:duration=first:normalize=0[aout]"
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(rendered)]
+        for seg_path in segment_paths:
+            command += ["-i", str(seg_path)]
+        command += ["-filter_complex", ";".join(filters + [mix]),
+                    "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+                    "-t", f"{duration:.3f}", "-movflags", "+faststart", str(work_dir / "dubbed.mp4")]
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        dubbed = work_dir / "dubbed.mp4"
+        if proc.returncode or not dubbed.is_file() or dubbed.stat().st_size == 0:
+            raise PipelineError("Dubbed audio mux failed: " + (proc.stderr or proc.stdout)[-800:])
+        os.replace(dubbed, rendered)
+        return "applied"
+    finally:
+        for seg_path in segment_paths:
+            seg_path.unlink(missing_ok=True)
+        try:
+            dub_dir.rmdir()
+        except OSError:
+            pass
+
+
 def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
     state_path = _edit_state_path(job_dir, edit_id)
     try:
@@ -1329,6 +1409,18 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
             trimmed.unlink(missing_ok=True)
             cleaned.unlink(missing_ok=True)
             (edit_dir / "music-mixed.mp4").unlink(missing_ok=True)
+        # Phase 15: optional dubbed audio (stock TTS voices only). Any
+        # failure keeps the original rendered audio and is recorded.
+        dubbing_status = "none"
+        if settings.get("dubbing_enabled"):
+            try:
+                dubbing_status = _apply_dubbed_audio(
+                    output, captions, duration,
+                    str(settings.get("dubbing_language") or settings.get("subtitle_language") or "en"),
+                    settings.get("dubbing_voice"), ffmpeg, edit_dir)
+            except Exception as exc:
+                dubbing_status = f"unavailable: {str(exc)[:200]}"
+                (edit_dir / "dubbed.mp4").unlink(missing_ok=True)
         expected_width, expected_height = ASPECT_DIMENSIONS.get(
             settings.get("aspect_ratio", "9:16"), (1080, 1920))
         state["render"] = {
@@ -1346,6 +1438,8 @@ def _run_clip_edit(job_id: str, edit_id: str, job_dir: Path) -> None:
             "callouts": len(callouts),
             "music": music_status,
             "generated_placements": generated_count,
+            "dubbing": dubbing_status,
+            "subtitle_language": settings.get("subtitle_language"),
         }
         preset_id = settings.get("export_preset")
         if preset_id:

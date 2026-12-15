@@ -202,7 +202,7 @@ def _speaker_ranges(segments: list[dict[str, Any]], start: float, end: float) ->
     return ranges
 
 
-def _transcribe(source: Path) -> list[dict[str, Any]]:
+def _transcribe(source: Path, language: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     try:
         import whisperx
         import torch
@@ -212,18 +212,24 @@ def _transcribe(source: Path) -> list[dict[str, Any]]:
     compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "float16" if device == "cuda" else "int8")
     model = whisperx.load_model(os.getenv("WHISPER_MODEL", "small"), device, compute_type=compute_type)
     audio = whisperx.load_audio(str(source))
-    result = model.transcribe(audio, batch_size=int(os.getenv("WHISPER_BATCH_SIZE", "4")))
+    transcribe_kwargs: dict[str, Any] = {"batch_size": int(os.getenv("WHISPER_BATCH_SIZE", "4"))}
+    if language:
+        transcribe_kwargs["language"] = language
+    result = model.transcribe(audio, **transcribe_kwargs)
     segments = result.get("segments", [])
-    language = result.get("language")
+    detected_language = result.get("language")
+    language = detected_language
+    alignment_status = "not_attempted"
     if segments and language:
         try:
             align_model, metadata = whisperx.load_align_model(language_code=language, device=device)
             aligned = whisperx.align(segments, align_model, metadata, audio, device,
                                      return_char_alignments=False)
             segments = aligned.get("segments", segments)
+            alignment_status = "applied"
         except Exception:
             # Segment timestamps remain usable when forced alignment is unavailable.
-            pass
+            alignment_status = "unavailable"
     # Optional gated diarization (Phase 6): only when explicitly enabled and
     # a Hugging Face token is configured. Best-effort: any failure leaves
     # segments unchanged and speaker signals are reported as missing.
@@ -252,8 +258,18 @@ def _transcribe(source: Path) -> list[dict[str, Any]]:
             normalized_segment = {"start": start, "end": end, "text": text, "words": word_items}
             if segment.get("speaker") is not None:
                 normalized_segment["speaker"] = str(segment["speaker"])
+            confidence = segment.get("score", segment.get("avg_logprob"))
+            if isinstance(confidence, (int, float)):
+                normalized_segment["confidence"] = float(confidence)
             normalized.append(normalized_segment)
-    return normalized
+    diarization_enabled = os.getenv("CLIPFORGE_WHISPER_DIARIZE", "").strip().lower() in ("1", "true", "yes")
+    metadata = {
+        "detected_language": detected_language,
+        "requested_language": transcribe_kwargs.get("language"),
+        "alignment": alignment_status,
+        "diarization": "attempted" if diarization_enabled and os.getenv("HF_TOKEN") else "unavailable",
+    }
+    return normalized, metadata
 
 
 def _scene_times(source: Path) -> list[float]:
@@ -798,7 +814,9 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
                         max_clip_seconds: float | None = None,
                         max_clips: int | None = None,
                         audience: str | None = None,
-                        tone: str | None = None) -> list[dict[str, Any]]:
+                        tone: str | None = None,
+                        transcription_language: str | None = None,
+                        target_languages: list[str] | None = None) -> list[dict[str, Any]]:
     _aspect_dimensions(aspect_ratio)
     transition_duration = _validate_transition_options(transition, transition_duration)
     duration = float(media.get("format", {}).get("duration", 0))
@@ -814,7 +832,7 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
     progress(25, "Analyzing speech activity with Auto-Editor")
     active_ranges = _auto_editor_ranges(source, output_dir)
     progress(30, "Transcribing speech with WhisperX")
-    segments = _transcribe(source)
+    segments, transcription_metadata = _transcribe(source, transcription_language)
     if not segments:
         raise PipelineError("WhisperX found no usable speech segments")
     progress(72, "Ranking explainable clip candidates")
@@ -825,6 +843,8 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
         audience=audience, tone=tone, aspect_ratio=aspect_ratio)
     if not candidates:
         raise PipelineError("No candidate segments fit the configured clip duration range")
+    for _candidate in candidates:
+        _candidate["source_language"] = transcription_metadata.get("detected_language")
     # Phase 6 multimodal pass: measured visual presence/activity by timestamp
     # (bounded sampling; degrades to a reported missing signal), then
     # validated generated metadata per clip via the model orchestrator.
@@ -846,12 +866,51 @@ def analyze_and_extract(source: Path, output_dir: Path, media: dict[str, Any],
                 tone=tone,
                 aspect_ratio=aspect_ratio,
             )
+        # Phase 15: optional per-clip localized captions via the LLM
+        # translation layer. Segment timestamps are preserved; translated
+        # captions keep the source segment timing (word-level translated
+        # timing is not available). Failures are recorded per language —
+        # translations are never fabricated locally.
+        localized_targets = [lang for lang in (target_languages or [])
+                             if lang != transcription_metadata.get("detected_language")]
+        for candidate in candidates:
+            candidate["source_language"] = transcription_metadata.get("detected_language")
+            if not localized_targets:
+                continue
+            caption_texts = [str(c.get("text") or "") for c in candidate.get("captions") or []]
+            if not caption_texts:
+                candidate["localized"] = {}
+                continue
+            localized: dict[str, Any] = {}
+            localized_errors: dict[str, str] = {}
+            for target_lang in localized_targets:
+                try:
+                    translated = orchestrator.translate_texts(
+                        caption_texts,
+                        source_language=str(transcription_metadata.get("detected_language") or "auto"),
+                        target_language=target_lang,
+                    )
+                    localized[target_lang] = {
+                        "captions": [{"start": c.get("start"), "end": c.get("end"), "text": text}
+                                     for c, text in zip(candidate.get("captions") or [], translated["translations"])],
+                        "provider": translated.get("provider"),
+                        "model": translated.get("model"),
+                    }
+                except Exception as exc:
+                    localized_errors[target_lang] = str(exc)[:300]
+            candidate["localized"] = localized
+            if localized_errors:
+                candidate["localized_errors"] = localized_errors
         try:
             (output_dir / "ai-analysis.json").write_text(json.dumps({
                 "model_usage": orchestrator.ledger_summary(),
                 "providers": orchestrator.providers_status(),
                 "visual_samples": len(visual_samples),
                 "diarization": "whisperx" if os.getenv("CLIPFORGE_WHISPER_DIARIZE", "").strip().lower() in ("1", "true", "yes") else "unavailable",
+                "source_language": transcription_metadata.get("detected_language"),
+                "transcription_language_requested": transcription_metadata.get("requested_language"),
+                "alignment": transcription_metadata.get("alignment"),
+                "target_languages": list(target_languages or []),
             }, indent=2), encoding="utf-8")
         except Exception:
             pass
