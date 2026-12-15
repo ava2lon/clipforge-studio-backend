@@ -47,7 +47,26 @@ logger = logging.getLogger(__name__)
 _WORKDIR = Path(os.getenv("CLIPFORGE_WORKDIR", "/tmp/clipforge")).resolve()
 _WORKDIR.mkdir(parents=True, exist_ok=True)
 _DB_PATH = Path(os.getenv("CLIPFORGE_DB_PATH", str(_WORKDIR / "clipforge.sqlite3")))
-_STORE = JobStore(_DB_PATH)
+
+
+def _create_store() -> Any:
+    """Select the job persistence adapter (Phase 17).
+
+    CLIPFORGE_JOB_STORE=postgres selects PostgresJobStore (requires
+    CLIPFORGE_POSTGRES_URL or DATABASE_URL); anything else keeps the
+    SQLite JobStore so rollback is an env flip, never a code change.
+    """
+    kind = os.getenv("CLIPFORGE_JOB_STORE", "sqlite").strip().lower()
+    if kind == "postgres":
+        from renderer.job_store_pg import PostgresJobStore
+
+        return PostgresJobStore()
+    if kind not in ("sqlite", ""):
+        raise RuntimeError(f"Unknown CLIPFORGE_JOB_STORE: {kind!r} (expected 'sqlite' or 'postgres')")
+    return JobStore(_DB_PATH)
+
+
+_STORE = _create_store()
 # Source URLs are deliberately not stored in SQLite: signed URLs are bearer credentials.
 _EXECUTOR = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="clipforge")
 _RENDER_LOCK = threading.RLock()
@@ -71,6 +90,7 @@ def runtime_metrics() -> dict[str, Any]:
     disk = shutil.disk_usage(_WORKDIR)
     active_edits = _count_active_edit_renders(_WORKDIR)
     return {
+        "job_store": os.getenv("CLIPFORGE_JOB_STORE", "sqlite").strip().lower() or "sqlite",
         "jobs_by_state": _STORE.counts_by_state(),
         "queue": {
             "active_jobs": _STORE.count_active(),
